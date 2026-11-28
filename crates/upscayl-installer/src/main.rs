@@ -1,3 +1,193 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {}
+mod cli;
+mod payload;
+mod ui;
+mod win_integration;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use cli::{InstallerCli, parse_cli};
+use payload::{
+    ExtractProgress, copy_pe_stub_as_uninstaller, extract_payload_from_exe,
+    pack_directory_to_setup_exe,
+};
+use win_integration::{
+    create_shortcut, default_install_dir, desktop_shortcut_path, read_install_location_from_registry,
+    remove_installed_files, remove_shortcuts, remove_uninstall_registry, schedule_self_delete,
+    start_menu_shortcut_path, terminate_running_upscayl, write_uninstall_registry,
+};
+
+/// Configuration for executing an installation pass.
+#[derive(Debug, Clone)]
+pub struct InstallConfig {
+    pub install_dir: PathBuf,
+    pub create_desktop_shortcut: bool,
+    pub create_start_menu_shortcut: bool,
+    pub reg_subkey: String,
+}
+
+/// Executes full installation: terminates running app, extracts payload, writes uninstaller stub,
+/// creates requested `.lnk` shortcuts, and registers HKCU Uninstall metadata.
+pub fn perform_install(
+    cfg: &InstallConfig,
+    progress_tx: Option<&flume::Sender<ExtractProgress>>,
+) -> Result<()> {
+    let current_exe = std::env::current_exe().context("failed to resolve installer exe path")?;
+
+    terminate_running_upscayl();
+
+    let stats = extract_payload_from_exe(&current_exe, &cfg.install_dir, progress_tx)?;
+    let uninstaller_dest = cfg.install_dir.join("uninstall.exe");
+    let uninstaller_bytes = copy_pe_stub_as_uninstaller(&current_exe, &uninstaller_dest)?;
+
+    let target_exe = cfg.install_dir.join("upscayl.exe");
+    let icon_path = {
+        let staged_ico = cfg.install_dir.join("assets").join("icons").join("upscayl.ico");
+        if staged_ico.is_file() {
+            staged_ico
+        } else {
+            target_exe.clone()
+        }
+    };
+
+    if cfg.create_desktop_shortcut {
+        if let Some(desktop_lnk) = desktop_shortcut_path() {
+            create_shortcut(
+                &desktop_lnk,
+                &target_exe,
+                &cfg.install_dir,
+                &icon_path,
+                "Upscayl AI Image Upscaler",
+            )?;
+        }
+    }
+
+    if cfg.create_start_menu_shortcut {
+        if let Some(start_lnk) = start_menu_shortcut_path() {
+            create_shortcut(
+                &start_lnk,
+                &target_exe,
+                &cfg.install_dir,
+                &icon_path,
+                "Upscayl AI Image Upscaler",
+            )?;
+        }
+    }
+
+    let total_kb = ((stats.bytes_written + uninstaller_bytes) / 1024).max(1) as u32;
+    write_uninstall_registry(
+        &cfg.reg_subkey,
+        &cfg.install_dir,
+        env!("CARGO_PKG_VERSION"),
+        total_kb,
+    )?;
+
+    Ok(())
+}
+
+/// Executes uninstallation: terminates running app, removes files, shortcuts, and registry key.
+///
+/// When `schedule_delete_now` is true (silent uninstall), immediately schedules delayed self-delete
+/// of `uninstall.exe` and `install_dir`. Otherwise returns `Some(install_dir)` so GUI mode can
+/// schedule self-delete upon closing.
+pub fn perform_uninstall(
+    install_dir: &Path,
+    reg_subkey: &str,
+    schedule_delete_now: bool,
+) -> Result<Option<PathBuf>> {
+    terminate_running_upscayl();
+    remove_installed_files(install_dir)?;
+    remove_shortcuts();
+    remove_uninstall_registry(reg_subkey)?;
+
+    let current_exe = std::env::current_exe().ok();
+    let is_inside_install_dir = current_exe.as_ref().is_some_and(|exe| {
+        exe.parent()
+            .is_some_and(|parent| parent.eq_ignore_ascii_case(install_dir) || parent == install_dir)
+    });
+
+    if let Some(exe) = current_exe.filter(|_| is_inside_install_dir) {
+        if schedule_delete_now {
+            schedule_self_delete(&exe, install_dir)?;
+            return Ok(None);
+        }
+        return Ok(Some(install_dir.to_path_buf()));
+    }
+
+    Ok(None)
+}
+
+trait PathEqIgnoreCase {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+
+impl PathEqIgnoreCase for Path {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        self.to_string_lossy()
+            .eq_ignore_ascii_case(&other.to_string_lossy())
+    }
+}
+
+fn resolve_uninstall_dir(cli: &InstallerCli) -> PathBuf {
+    if let Some(dir) = &cli.install_dir {
+        return dir.clone();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("uninstall"))
+        {
+            if let Some(parent) = exe.parent() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    read_install_location_from_registry(&cli.reg_subkey).unwrap_or_else(default_install_dir)
+}
+
+fn run_cli_mode(cli: &InstallerCli) -> Result<()> {
+    if let Some(pack) = &cli.pack_payload {
+        let base_exe = std::env::current_exe().context("failed to resolve upscayl-installer.exe")?;
+        let stats = pack_directory_to_setup_exe(&base_exe, &pack.staging_dir, &pack.output_exe)?;
+        println!(
+            "Packed {} files ({} bytes PE + {} bytes tar.zst) -> {}",
+            stats.files_packed,
+            stats.base_pe_bytes,
+            stats.payload_bytes,
+            pack.output_exe.display()
+        );
+        return Ok(());
+    }
+
+    if cli.uninstall {
+        let install_dir = resolve_uninstall_dir(cli);
+        perform_uninstall(&install_dir, &cli.reg_subkey, true)?;
+        return Ok(());
+    }
+
+    let cfg = InstallConfig {
+        install_dir: cli.install_dir.clone().unwrap_or_else(default_install_dir),
+        create_desktop_shortcut: !cli.no_shortcuts,
+        create_start_menu_shortcut: !cli.no_shortcuts,
+        reg_subkey: cli.reg_subkey.clone(),
+    };
+    perform_install(&cfg, None)
+}
+
+fn main() {
+    let cli = parse_cli();
+
+    if cli.pack_payload.is_some() || cli.silent {
+        if let Err(err) = run_cli_mode(&cli) {
+            eprintln!("upscayl-installer error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    ui::run_gui(cli);
+}

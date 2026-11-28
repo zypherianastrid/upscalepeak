@@ -4715,9 +4715,13 @@ name = "upscayl-installer"
 version = "2.15.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
+ "flume 0.11.1",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "tar",
+ "unicode-segmentation",
  "windows 0.61.3",
  "winreg 0.55.0",
  "zstd",
