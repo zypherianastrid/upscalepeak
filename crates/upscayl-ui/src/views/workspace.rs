@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use gpui::{
     App, Context, Entity, FocusHandle, MouseButton, ObjectFit, PathPromptOptions, Render, Window,
     div, img, prelude::*, px,
@@ -8,6 +10,16 @@ use crate::notifications::open_folder;
 use crate::state::{ToastKind, UpscaylState, ViewMode};
 use crate::theme::{StudioTheme, ThemeColors};
 use crate::views::compare_canvas::CompareCanvas;
+
+/// Returns `Some(dir)` only if `path` exists as a directory (validates batch completion cards).
+pub fn valid_batch_output_path(path: Option<&Path>) -> Option<PathBuf> {
+    path.filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
+/// Returns `Some(file)` only if `path` exists as a regular file (validates single comparison view).
+pub fn valid_single_output_path(path: Option<&Path>) -> Option<PathBuf> {
+    path.filter(|p| p.is_file()).map(Path::to_path_buf)
+}
 
 /// Studio right-hand workspace pane managing dropzone, preview, GPU comparison, batch view, and progress overlay.
 pub struct WorkspaceView {
@@ -59,6 +71,7 @@ impl WorkspaceView {
                             let err_title = s.t("ERRORS.INVALID_IMAGE_ERROR.TITLE").to_string();
                             s.push_toast(ToastKind::Error, err_title, format!("{err:#}"));
                         }
+                        s.flush_asset_evictions(cx);
                         cx.notify();
                     });
                 }
@@ -197,7 +210,8 @@ impl Render for WorkspaceView {
 
         if batch_mode {
             if let Some(dir) = selected_batch_dir {
-                let open_dir = last_output_path.clone().unwrap_or_else(|| dir.clone());
+                let valid_batch_output = valid_batch_output_path(last_output_path.as_deref());
+                let open_dir = valid_batch_output.clone().unwrap_or_else(|| dir.clone());
                 let open_state = state_open_err.clone();
                 workspace = workspace.child(
                     div()
@@ -252,7 +266,7 @@ impl Render for WorkspaceView {
                                 .text_color(colors.text_secondary)
                                 .child(dir.display().to_string()),
                         )
-                        .when_some(last_output_path, |card, out| {
+                        .when_some(valid_batch_output, |card, out| {
                             card.child(
                                 div()
                                     .p_3()
@@ -315,7 +329,8 @@ impl Render for WorkspaceView {
                 ));
             }
         } else if let Some(img_path) = selected_image {
-            let is_compared = last_output_path.is_some();
+            let valid_single_output = valid_single_output_path(last_output_path.as_deref());
+            let is_compared = valid_single_output.is_some();
             let target_dims = if is_compared {
                 upscaled_image_dims.or(predicted_dims)
             } else {
@@ -418,7 +433,7 @@ impl Render for WorkspaceView {
                                             },
                                         ))
                                     })
-                                    .when_some(last_output_path.clone(), |row, out_path| {
+                                    .when_some(valid_single_output.clone(), |row, out_path| {
                                         let open_state = state_open_err.clone();
                                         row.child(studio_button(
                                             "workspace-open-output",
@@ -482,6 +497,8 @@ impl Render for WorkspaceView {
                     .id("workspace-progress-overlay")
                     .absolute()
                     .inset_0()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .bg(colors.overlay_backdrop)
                     .flex()
                     .items_center()
@@ -565,5 +582,39 @@ impl Render for WorkspaceView {
         }
 
         workspace.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_valid_output_paths_enforce_mode_file_vs_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_workspace_paths_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("upscaled.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        assert_eq!(valid_batch_output_path(Some(&dir)), Some(dir.clone()));
+        assert_eq!(valid_batch_output_path(Some(&file)), None);
+        assert_eq!(
+            valid_batch_output_path(Some(&PathBuf::from("nonexistent_dir_xyz"))),
+            None
+        );
+
+        assert_eq!(valid_single_output_path(Some(&file)), Some(file.clone()));
+        assert_eq!(valid_single_output_path(Some(&dir)), None);
+        assert_eq!(
+            valid_single_output_path(Some(&PathBuf::from("nonexistent_file.png"))),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

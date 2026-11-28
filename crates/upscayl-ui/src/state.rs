@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use gpui::Context;
+use gpui::{App, Context, ImgResourceLoader, Resource};
 use upscayl_core::{
     AppSettings, BUILT_IN_MODELS, BatchJobConfig, DoubleJobConfig, Language, RuntimePaths,
     SaveFormat, SingleJobConfig, SystemSpecs, ThemeMode, UpscaleEvent, UpscaylRunner,
-    collect_system_info, resolve_runtime_paths, scan_custom_models, tr,
+    collect_system_info, is_built_in_model, resolve_runtime_paths, scan_custom_models, tr,
 };
 
 use crate::clipboard::is_supported_image_path;
@@ -95,6 +96,7 @@ pub struct UpscaylState {
     pub toasts: Vec<ToastMessage>,
     pub active_job_started_at: Option<Instant>,
     pub show_jpg_recommendation: bool,
+    pending_asset_evictions: Vec<PathBuf>,
     next_toast_id: u64,
 }
 
@@ -151,14 +153,11 @@ impl UpscaylState {
             toasts: Vec::new(),
             active_job_started_at: None,
             show_jpg_recommendation: false,
+            pending_asset_evictions: Vec::new(),
             next_toast_id: 1,
         };
 
-        if let Some(custom_dir) = state.settings.custom_models_dir.clone() {
-            if let Err(err) = state.load_custom_models(&custom_dir) {
-                state.push_log(format!("Custom models warning: {err:#}"));
-            }
-        }
+        state.init_models_from_settings();
 
         state
     }
@@ -205,7 +204,19 @@ impl UpscaylState {
             toasts: Vec::new(),
             active_job_started_at: None,
             show_jpg_recommendation: false,
+            pending_asset_evictions: Vec::new(),
             next_toast_id: 1,
+        }
+    }
+
+    pub(crate) fn init_models_from_settings(&mut self) {
+        if let Some(custom_dir) = self.settings.custom_models_dir.clone() {
+            if let Err(err) = self.load_custom_models(&custom_dir) {
+                self.push_log(format!("Custom models warning: {err:#}"));
+            }
+        }
+        if self.ensure_valid_selected_model() {
+            self.persist_settings_logged();
         }
     }
 
@@ -387,9 +398,7 @@ impl UpscaylState {
         self.settings.custom_models_dir = None;
         self.custom_models.clear();
         self.rebuild_available_models();
-        if !self.available_models.contains(&self.settings.model) {
-            self.settings.model = BUILT_IN_MODELS[0].to_string();
-        }
+        self.ensure_valid_selected_model();
         self.persist_settings_logged();
     }
 
@@ -406,6 +415,7 @@ impl UpscaylState {
         self.settings = defaults;
         self.custom_models.clear();
         self.rebuild_available_models();
+        self.ensure_valid_selected_model();
         self.output_dir = None;
         self.show_jpg_recommendation = false;
         Ok(())
@@ -425,15 +435,21 @@ impl UpscaylState {
 
     /// Switches between single-image and batch-folder modes, clearing incompatible double-upscayl state.
     pub fn set_batch_mode(&mut self, batch_mode: bool) {
+        if self.settings.batch_mode == batch_mode {
+            return;
+        }
         self.settings.batch_mode = batch_mode;
         if batch_mode {
             self.settings.double_upscayl = false;
         }
+        self.last_output_path = None;
+        self.upscaled_image_dims = None;
         self.persist_settings_logged();
     }
 
     /// Selects a single input image and clears prior output state.
     pub fn set_selected_image(&mut self, path: PathBuf, dims: Option<ImageDimensions>) {
+        self.queue_asset_eviction(path.clone());
         self.selected_image = Some(path);
         self.selected_image_dims = dims;
         self.last_output_path = None;
@@ -506,8 +522,73 @@ impl UpscaylState {
         self.custom_models = found.clone();
         self.settings.custom_models_dir = Some(dir.to_path_buf());
         self.rebuild_available_models();
+        self.ensure_valid_selected_model();
         self.persist_settings_logged();
         Ok(found)
+    }
+
+    fn ensure_valid_selected_model(&mut self) -> bool {
+        if self.available_models.contains(&self.settings.model) {
+            return false;
+        }
+        let previous = self.settings.model.clone();
+        self.settings.model = BUILT_IN_MODELS[0].to_string();
+        self.push_log(format!(
+            "Selected model '{previous}' is unavailable; reset to '{}'",
+            self.settings.model
+        ));
+        true
+    }
+
+    fn queue_asset_eviction(&mut self, path: PathBuf) {
+        if !self.pending_asset_evictions.contains(&path) {
+            self.pending_asset_evictions.push(path);
+        }
+    }
+
+    /// Evicts any pending file-backed image paths from GPUI's [`ImgResourceLoader`] cache.
+    pub fn flush_asset_evictions(&mut self, cx: &mut App) {
+        for path in self.pending_asset_evictions.drain(..) {
+            let res = Resource::Path(Arc::from(path.as_path()));
+            cx.remove_asset::<ImgResourceLoader>(&res);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_asset_evictions(&self) -> &[PathBuf] {
+        &self.pending_asset_evictions
+    }
+
+    /// Resolves effective [`RuntimePaths`], switching `models_dir` to `custom_models_dir` for custom models.
+    pub fn resolve_effective_runtime_paths(&self) -> Result<RuntimePaths> {
+        let mut paths = match self.runtime_paths.clone() {
+            Some(p) => p,
+            None => {
+                let msg = self
+                    .runtime_error
+                    .clone()
+                    .unwrap_or_else(|| "Missing upscayl-bin.exe runtime paths".to_string());
+                bail!(msg);
+            }
+        };
+
+        if !is_built_in_model(&self.settings.model) {
+            let Some(custom_dir) = self.settings.custom_models_dir.clone() else {
+                bail!(
+                    "Custom model '{}' is selected, but no custom models folder is configured.",
+                    self.settings.model
+                );
+            };
+            if !custom_dir.is_dir() {
+                bail!(
+                    "Custom models folder does not exist: {}",
+                    custom_dir.display()
+                );
+            }
+            paths.models_dir = custom_dir;
+        }
+
+        Ok(paths)
     }
 
     fn rebuild_available_models(&mut self) {
@@ -622,6 +703,12 @@ impl UpscaylState {
                 self.progress.active = false;
                 self.progress.percent = 100.0;
                 self.last_output_path = Some(out_path.clone());
+                if !self.settings.batch_mode {
+                    self.queue_asset_eviction(out_path.clone());
+                    if let Some(src) = self.selected_image.clone() {
+                        self.queue_asset_eviction(src);
+                    }
+                }
                 if let Some(started) = self.active_job_started_at.take() {
                     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
                     self.settings.last_upscayl_duration_ms = Some(elapsed_ms);
@@ -676,16 +763,12 @@ impl UpscaylState {
         }
     }
 
-    /// Validates inputs and starts the appropriate single, double, or batch job via [`UpscaylRunner`].
-    #[allow(dead_code)]
-    pub fn start_upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let Some(paths) = self.runtime_paths.clone() else {
-            let msg = self
-                .runtime_error
-                .clone()
-                .unwrap_or_else(|| "Missing upscayl-bin.exe runtime paths".to_string());
-            bail!(msg);
-        };
+    /// Validates inputs, resolves built-in/custom runtime paths, starts the runner, and marks progress active synchronously.
+    pub fn start_runner_job(&mut self) -> Result<flume::Receiver<UpscaleEvent>> {
+        if self.progress.active || self.runner.is_running() {
+            bail!("An upscale job is already running");
+        }
+        let paths = self.resolve_effective_runtime_paths()?;
         let Some(output_dir) = self.effective_output_dir() else {
             bail!("{}", self.t("ERRORS.NO_OUTPUT_FOLDER_ERROR.DESCRIPTION"));
         };
@@ -757,6 +840,24 @@ impl UpscaylState {
             }
         };
 
+        // Mark active synchronously right after runner start succeeds to prevent rapid double-clicks.
+        self.progress = JobProgress {
+            active: true,
+            percent: 0.0,
+            phase: "processing".to_string(),
+            batch_completed: 0,
+            is_double: self.settings.double_upscayl && !self.settings.batch_mode,
+            pass: 1,
+        };
+        self.active_job_started_at = Some(Instant::now());
+        Ok(rx)
+    }
+
+    /// Validates inputs and starts the appropriate single, double, or batch job via [`UpscaylRunner`].
+    #[allow(dead_code)]
+    pub fn start_upscale(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let rx = self.start_runner_job()?;
+
         cx.spawn(async move |this, cx| {
             let mut saw_terminal = false;
             while let Ok(event) = rx.recv_async().await {
@@ -774,6 +875,7 @@ impl UpscaylState {
                 };
                 let update_res = this.update(cx, |state, cx| {
                     state.apply_upscale_event(event);
+                    state.flush_asset_evictions(cx);
                     if let Some((is_success, body)) = notify_payload {
                         let title = if is_success {
                             state.t("APP.PROGRESS.SUCCESS_TITLE")
@@ -1086,6 +1188,167 @@ mod tests {
 
         state.set_gpu_id(" 0,1 ");
         assert_eq!(state.settings.gpu_id, "0,1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_effective_runtime_paths_for_built_in_and_custom_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_custom_runtime_paths_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let built_in_dir = dir.join("built_in_models");
+        let custom_dir = dir.join("custom_models");
+        std::fs::create_dir_all(&built_in_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        state.runtime_paths = Some(RuntimePaths {
+            bin_path: dir.join("upscayl-bin.exe"),
+            models_dir: built_in_dir.clone(),
+            is_installed: false,
+        });
+
+        // Built-in model keeps built-in models_dir even if custom_models_dir is set.
+        state.settings.custom_models_dir = Some(custom_dir.clone());
+        state.settings.model = "upscayl-standard-4x".to_string();
+        assert_eq!(
+            state.resolve_effective_runtime_paths().unwrap().models_dir,
+            built_in_dir
+        );
+
+        // Custom model requires custom_models_dir and switches models_dir to it.
+        state.settings.model = "my-custom-4x".to_string();
+        assert_eq!(
+            state.resolve_effective_runtime_paths().unwrap().models_dir,
+            custom_dir
+        );
+
+        // Missing or nonexistent custom_models_dir produces a clear error.
+        state.settings.custom_models_dir = Some(dir.join("missing_custom"));
+        assert!(state.resolve_effective_runtime_paths().is_err());
+
+        state.settings.custom_models_dir = None;
+        assert!(state.resolve_effective_runtime_paths().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dangling_custom_model_reset_on_init_load_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_dangling_model_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder_a = dir.join("models_a");
+        let folder_b = dir.join("models_b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        std::fs::write(folder_a.join("alpha-4x.param"), b"p").unwrap();
+        std::fs::write(folder_a.join("alpha-4x.bin"), b"b").unwrap();
+        std::fs::write(folder_b.join("beta-4x.param"), b"p").unwrap();
+        std::fs::write(folder_b.join("beta-4x.bin"), b"b").unwrap();
+
+        // Startup with dangling custom model and missing custom_models_dir resets to BUILT_IN_MODELS[0].
+        let mut dangling_settings = AppSettings::default();
+        dangling_settings.model = "deleted-custom-4x".to_string();
+        dangling_settings.custom_models_dir = Some(dir.join("removed_folder"));
+        let mut state = UpscaylState::with_settings_for_test(dangling_settings, None);
+        state.init_models_from_settings();
+        assert_eq!(state.settings.model, BUILT_IN_MODELS[0]);
+
+        // Loading folder_a and selecting alpha-4x, then loading folder_b (without alpha-4x) must reset.
+        state.load_custom_models(&folder_a).unwrap();
+        state.set_model("alpha-4x");
+        assert_eq!(state.settings.model, "alpha-4x");
+
+        state.load_custom_models(&folder_b).unwrap();
+        assert_eq!(state.settings.model, BUILT_IN_MODELS[0]);
+
+        // Selecting beta-4x then clearing custom models resets to BUILT_IN_MODELS[0].
+        state.set_model("beta-4x");
+        state.clear_custom_models();
+        assert_eq!(state.settings.model, BUILT_IN_MODELS[0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_start_runner_job_sets_progress_active_synchronously_and_blocks_double_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_sync_start_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_img = dir.join("photo.png");
+        let img_buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        image::DynamicImage::ImageRgba8(img_buf).save(&src_img).unwrap();
+
+        let existing_out = dir.join("photo_upscayl_4x_upscayl-standard-4x.png");
+        std::fs::write(&existing_out, b"already_here").unwrap();
+
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        state.runtime_paths = Some(RuntimePaths {
+            bin_path: dir.join("upscayl-bin.exe"),
+            models_dir: dir.clone(),
+            is_installed: false,
+        });
+        state.settings.overwrite = false;
+        state.set_selected_image(src_img, None);
+
+        let rx = state.start_runner_job().unwrap();
+        assert!(
+            state.progress.active,
+            "progress.active must be true synchronously before async event loop drains rx"
+        );
+        assert!(
+            state.start_runner_job().is_err(),
+            "Rapid second start_runner_job call must fail while job is active"
+        );
+
+        for ev in rx {
+            state.apply_upscale_event(ev);
+        }
+        assert!(!state.progress.active);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_set_batch_mode_clears_stale_last_output_path_and_done_queues_eviction() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_mode_evict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_img = dir.join("in.png");
+        let img_buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(2, 2, image::Rgba([9, 8, 7, 255]));
+        image::DynamicImage::ImageRgba8(img_buf).save(&src_img).unwrap();
+
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        state.load_image_from_path(src_img.clone()).unwrap();
+        assert!(state.pending_asset_evictions().contains(&src_img));
+
+        let out_file = dir.join("out.png");
+        std::fs::write(&out_file, b"png").unwrap();
+        state.apply_upscale_event(UpscaleEvent::Done(out_file.clone()));
+        assert_eq!(state.last_output_path.as_ref(), Some(&out_file));
+        assert!(state.pending_asset_evictions().contains(&out_file));
+
+        // Same mode is a no-op; switching mode clears stale last_output_path & upscaled_image_dims.
+        state.set_batch_mode(false);
+        assert_eq!(state.last_output_path.as_ref(), Some(&out_file));
+
+        state.set_batch_mode(true);
+        assert_eq!(state.last_output_path, None);
+        assert_eq!(state.upscaled_image_dims, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

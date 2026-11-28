@@ -156,8 +156,26 @@ pub fn classify_dropped_paths(paths: &[PathBuf], batch_mode: bool) -> DropTarget
     DropTarget::Invalid
 }
 
+/// Returns `true` and pushes a warning toast when an active upscale job blocks input replacement.
+pub fn guard_input_replacement_while_busy(state: &mut UpscaylState) -> bool {
+    if !state.progress.active {
+        return false;
+    }
+    let title = state.t("APP.PROGRESS_BAR.IN_PROGRESS_TITLE").to_string();
+    state.push_log("Ignored input replacement while upscale is in progress");
+    state.push_toast(
+        ToastKind::Warning,
+        title,
+        "Cannot replace input while an upscale job is running.",
+    );
+    true
+}
+
 /// Applies clipboard contents from `Ctrl+V` onto [`UpscaylState`], loading an image or surfacing a toast.
 pub fn apply_clipboard_item_to_state(state: &mut UpscaylState, item: Option<ClipboardItem>) {
+    if guard_input_replacement_while_busy(state) {
+        return;
+    }
     let Some(item) = item else {
         let title = state.t("ERRORS.INVALID_IMAGE_ERROR.TITLE").to_string();
         let desc = state
@@ -224,6 +242,9 @@ pub fn apply_clipboard_item_to_state(state: &mut UpscaylState, item: Option<Clip
 
 /// Applies Windows Drag & Drop [`ExternalPaths`] onto [`UpscaylState`].
 pub fn apply_dropped_paths_to_state(state: &mut UpscaylState, paths: &[PathBuf]) {
+    if guard_input_replacement_while_busy(state) {
+        return;
+    }
     match classify_dropped_paths(paths, state.settings.batch_mode) {
         DropTarget::SingleImage(path) => {
             if let Err(err) = state.load_image_from_path(path) {

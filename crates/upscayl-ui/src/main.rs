@@ -16,7 +16,9 @@ use gpui_platform::application;
 use upscayl_core::ThemeMode;
 
 use assets::EmbeddedAssets;
-use clipboard::{apply_clipboard_item_to_state, apply_dropped_paths_to_state};
+use clipboard::{
+    apply_clipboard_item_to_state, apply_dropped_paths_to_state, guard_input_replacement_while_busy,
+};
 use components::{register_text_input_keybindings, toast_banner};
 use state::{SidebarTab, UpscaylState};
 use theme::{StudioTheme, apply_window_dark_mode};
@@ -137,9 +139,17 @@ impl AppShell {
     }
 
     fn paste_from_clipboard(&mut self, _: &PasteImage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).progress.active {
+            self.state.update(cx, |s, cx| {
+                guard_input_replacement_while_busy(s);
+                cx.notify();
+            });
+            return;
+        }
         let item = cx.read_from_clipboard();
         self.state.update(cx, |s, cx| {
             apply_clipboard_item_to_state(s, item);
+            s.flush_asset_evictions(cx);
             cx.notify();
         });
     }
@@ -167,8 +177,16 @@ impl AppShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.read(cx).progress.active {
+            self.state.update(cx, |s, cx| {
+                guard_input_replacement_while_busy(s);
+                cx.notify();
+            });
+            return;
+        }
         self.state.update(cx, |s, cx| {
             apply_dropped_paths_to_state(s, paths.paths());
+            s.flush_asset_evictions(cx);
             cx.notify();
         });
     }
@@ -324,6 +342,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use upscayl_core::AppSettings;
 
     #[test]
     fn test_workspace_focus_restore_on_leaving_settings_and_opening_modal() {
@@ -348,5 +367,38 @@ mod tests {
 
         // If focus was stranded on an unmounted handle while Settings is closed, MUST restore workspace focus.
         assert!(tracker.evaluate_focus_restore(false, true, false, false));
+    }
+
+    #[test]
+    fn test_guard_input_replacement_while_busy_blocks_drop_and_paste() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_busy_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let original = dir.join("original.png");
+        let replacement = dir.join("replacement.png");
+        let img_buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        image::DynamicImage::ImageRgba8(img_buf.clone()).save(&original).unwrap();
+        image::DynamicImage::ImageRgba8(img_buf).save(&replacement).unwrap();
+
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        state.load_image_from_path(original.clone()).unwrap();
+
+        assert!(!guard_input_replacement_while_busy(&mut state));
+
+        state.progress.active = true;
+        assert!(guard_input_replacement_while_busy(&mut state));
+        assert!(!state.toasts.is_empty());
+        assert_eq!(state.toasts.last().unwrap().kind, crate::state::ToastKind::Warning);
+
+        // Also ensure apply_dropped_paths_to_state / apply_clipboard_item_to_state do not replace input when busy.
+        apply_dropped_paths_to_state(&mut state, std::slice::from_ref(&replacement));
+        assert_eq!(state.selected_image, Some(original));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

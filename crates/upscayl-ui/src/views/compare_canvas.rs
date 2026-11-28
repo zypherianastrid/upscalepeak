@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, Edges, Entity, ImgResourceLoader, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Resource, ScrollDelta,
-    ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*,
-    px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, Resource,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, TextAlign, TextRun, Window, canvas, div,
+    fill, point, prelude::*, px, size,
 };
 
 use crate::state::{UpscaylState, ViewMode};
@@ -307,15 +307,43 @@ fn bounds_to_rect(bounds: Bounds<Pixels>) -> RectF {
     }
 }
 
-fn paint_badge_label(
-    text: &str,
-    origin: Point<Pixels>,
-    bg: gpui::Rgba,
-    fg: gpui::Rgba,
-    border: gpui::Rgba,
-    window: &mut Window,
-    cx: &mut App,
-) {
+/// Asset loading state for the before/after comparison pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComparisonAssetStatus {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+/// Evaluates asset load completion or failure for original and upscaled images.
+pub fn evaluate_comparison_asset_status(
+    orig_loaded: Option<std::result::Result<(), String>>,
+    up_loaded: Option<std::result::Result<(), String>>,
+) -> ComparisonAssetStatus {
+    if let Some(Err(err)) = orig_loaded {
+        return ComparisonAssetStatus::Error(format!("Failed to load original image: {err}"));
+    }
+    if let Some(Err(err)) = up_loaded {
+        return ComparisonAssetStatus::Error(format!("Failed to load upscaled image: {err}"));
+    }
+    if orig_loaded.is_some() && up_loaded.is_some() {
+        ComparisonAssetStatus::Ready
+    } else {
+        ComparisonAssetStatus::Loading
+    }
+}
+
+/// Computes the left X coordinate for a right-aligned corner pill based on measured `pill_width`.
+pub fn compute_right_pill_x(
+    bounds_left: f32,
+    bounds_right: f32,
+    pill_width: f32,
+    margin_right: f32,
+) -> f32 {
+    (bounds_right - margin_right - pill_width).max(bounds_left + 12.0)
+}
+
+fn shape_badge_pill(text: &str, fg: gpui::Rgba, window: &mut Window) -> (ShapedLine, Pixels, Pixels) {
     let style = window.text_style();
     let font_size = px(11.0);
     let label: SharedString = text.to_string().into();
@@ -335,6 +363,22 @@ fn paint_badge_label(
     let pill_w = line.width + pad_x * 2.0;
     let line_h = px(16.0);
     let pill_h = line_h + pad_y * 2.0;
+    (line, pill_w, pill_h)
+}
+
+fn paint_shaped_badge(
+    line: &ShapedLine,
+    pill_w: Pixels,
+    pill_h: Pixels,
+    origin: Point<Pixels>,
+    bg: gpui::Rgba,
+    border: gpui::Rgba,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let pad_x = px(8.0);
+    let pad_y = px(4.0);
+    let line_h = px(16.0);
 
     let mut quad = fill(Bounds::new(origin, size(pill_w, pill_h)), bg);
     quad.corner_radii = Corners::all(px(6.0));
@@ -350,6 +394,40 @@ fn paint_badge_label(
         window,
         cx,
     );
+}
+
+fn paint_badge_label(
+    text: &str,
+    origin: Point<Pixels>,
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+    border: gpui::Rgba,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (line, pill_w, pill_h) = shape_badge_pill(text, fg, window);
+    paint_shaped_badge(&line, pill_w, pill_h, origin, bg, border, window, cx);
+}
+
+fn paint_right_aligned_badge_label(
+    text: &str,
+    bounds_left: Pixels,
+    bounds_right: Pixels,
+    top: Pixels,
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+    border: gpui::Rgba,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (line, pill_w, pill_h) = shape_badge_pill(text, fg, window);
+    let x = px(compute_right_pill_x(
+        f32::from(bounds_left),
+        f32::from(bounds_right),
+        f32::from(pill_w),
+        12.0,
+    ));
+    paint_shaped_badge(&line, pill_w, pill_h, point(x, top), bg, border, window, cx);
 }
 
 fn paint_loupe_header_label(
@@ -397,6 +475,7 @@ pub struct CompareCanvas {
     cursor_pos: Option<Point<Pixels>>,
     last_pair_key: Option<(PathBuf, PathBuf)>,
     layout_snapshot: Rc<RefCell<CanvasLayoutSnapshot>>,
+    loaded_up_image: Rc<RefCell<Option<(PathBuf, Arc<RenderImage>)>>>,
 }
 
 impl CompareCanvas {
@@ -412,6 +491,7 @@ impl CompareCanvas {
             cursor_pos: None,
             last_pair_key: None,
             layout_snapshot: Rc::new(RefCell::new(CanvasLayoutSnapshot::default())),
+            loaded_up_image: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -600,6 +680,7 @@ impl Render for CompareCanvas {
         let pan_y = self.pan_y;
         let cursor_pos = self.cursor_pos;
         let layout_snapshot = Rc::clone(&self.layout_snapshot);
+        let loaded_up_image = Rc::clone(&self.loaded_up_image);
 
         div()
             .id("compare-canvas-surface")
@@ -619,32 +700,76 @@ impl Render for CompareCanvas {
                     move |bounds, _prepaint_bounds, window, cx| {
                         let orig_res = Resource::Path(Arc::from(orig_path.as_path()));
                         let up_res = Resource::Path(Arc::from(up_path.as_path()));
-                        let orig_img = window
-                            .use_asset::<ImgResourceLoader>(&orig_res, cx)
-                            .and_then(|res| res.ok());
-                        let up_img = window
-                            .use_asset::<ImgResourceLoader>(&up_res, cx)
-                            .and_then(|res| res.ok());
+                        let orig_asset = window.use_asset::<ImgResourceLoader>(&orig_res, cx);
+                        let up_asset = window.use_asset::<ImgResourceLoader>(&up_res, cx);
 
                         let container = bounds_to_rect(bounds);
-                        let (Some(orig_data), Some(up_data)) = (orig_img, up_img) else {
-                            *layout_snapshot.borrow_mut() = CanvasLayoutSnapshot {
-                                bounds: Some(bounds),
-                                contain_rect: Some(container),
-                            };
-                            paint_badge_label(
-                                "Loading comparison textures...",
-                                point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0)),
-                                colors.modal_bg,
-                                colors.text_secondary,
-                                colors.border,
-                                window,
-                                cx,
-                            );
+                        let status = evaluate_comparison_asset_status(
+                            orig_asset
+                                .as_ref()
+                                .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string())),
+                            up_asset
+                                .as_ref()
+                                .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string())),
+                        );
+
+                        match status {
+                            ComparisonAssetStatus::Error(err_msg) => {
+                                *layout_snapshot.borrow_mut() = CanvasLayoutSnapshot {
+                                    bounds: Some(bounds),
+                                    contain_rect: Some(container),
+                                };
+                                paint_badge_label(
+                                    &err_msg,
+                                    point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0)),
+                                    colors.danger_bg,
+                                    colors.danger,
+                                    colors.danger,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            ComparisonAssetStatus::Loading => {
+                                *layout_snapshot.borrow_mut() = CanvasLayoutSnapshot {
+                                    bounds: Some(bounds),
+                                    contain_rect: Some(container),
+                                };
+                                paint_badge_label(
+                                    "Loading comparison textures...",
+                                    point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0)),
+                                    colors.modal_bg,
+                                    colors.text_secondary,
+                                    colors.border,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            ComparisonAssetStatus::Ready => {}
+                        }
+
+                        let (Some(Ok(orig_data)), Some(Ok(up_data))) = (orig_asset, up_asset) else {
                             return;
                         };
 
+                        if let Some((prev_path, prev_img)) = loaded_up_image.borrow_mut().take() {
+                            if prev_path != up_path || !Arc::ptr_eq(&prev_img, &up_data) {
+                                let _ = window.drop_image(prev_img);
+                            }
+                        }
+                        *loaded_up_image.borrow_mut() = Some((up_path.clone(), Arc::clone(&up_data)));
+
                         if orig_data.frame_count() == 0 || up_data.frame_count() == 0 {
+                            paint_badge_label(
+                                "Failed to decode comparison image frames.",
+                                point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0)),
+                                colors.danger_bg,
+                                colors.danger,
+                                colors.danger,
+                                window,
+                                cx,
+                            );
                             return;
                         }
 
@@ -755,9 +880,11 @@ impl Render for CompareCanvas {
                                     window,
                                     cx,
                                 );
-                                paint_badge_label(
+                                paint_right_aligned_badge_label(
                                     up_label,
-                                    point(bounds.right() - px(96.0), bounds.top() + px(12.0)),
+                                    bounds.left(),
+                                    bounds.right(),
+                                    bounds.top() + px(12.0),
                                     colors.overlay_backdrop,
                                     colors.accent_highlight,
                                     colors.accent_highlight,
@@ -916,6 +1043,7 @@ impl Render for CompareCanvas {
 #[cfg(test)]
 mod tests {
     use super::compare_math::*;
+    use super::{ComparisonAssetStatus, compute_right_pill_x, evaluate_comparison_asset_status};
 
     #[test]
     fn test_compute_contain_rect_centers_landscape_and_portrait() {
@@ -1025,5 +1153,40 @@ mod tests {
         assert!((region.image_rect.y + region.image_rect.height * 0.5 - pane_cy).abs() < 1e-3);
         assert!(region.u_min >= 0.0 && region.u_max <= 1.0 && region.u_min < region.u_max);
         assert!(region.v_min >= 0.0 && region.v_max <= 1.0 && region.v_min < region.v_max);
+    }
+
+    #[test]
+    fn test_comparison_asset_status_errors_and_dynamic_right_pill_x() {
+        assert_eq!(
+            evaluate_comparison_asset_status(None, Some(Ok(()))),
+            ComparisonAssetStatus::Loading
+        );
+        assert_eq!(
+            evaluate_comparison_asset_status(Some(Ok(())), Some(Ok(()))),
+            ComparisonAssetStatus::Ready
+        );
+        assert_eq!(
+            evaluate_comparison_asset_status(
+                Some(Ok(())),
+                Some(Err("corrupt png".to_string()))
+            ),
+            ComparisonAssetStatus::Error("Failed to load upscaled image: corrupt png".to_string())
+        );
+        assert_eq!(
+            evaluate_comparison_asset_status(
+                Some(Err("missing file".to_string())),
+                None
+            ),
+            ComparisonAssetStatus::Error("Failed to load original image: missing file".to_string())
+        );
+
+        // Dynamic right pill position adapts to pill width rather than fixed 96px offset
+        let bounds_left = 100.0;
+        let bounds_right = 900.0;
+        let short_x = compute_right_pill_x(bounds_left, bounds_right, 70.0, 12.0);
+        let wide_x = compute_right_pill_x(bounds_left, bounds_right, 160.0, 12.0);
+        assert!((short_x - 818.0).abs() < 1e-3);
+        assert!((wide_x - 728.0).abs() < 1e-3);
+        assert!((wide_x + 160.0 - (bounds_right - 12.0)).abs() < 1e-3);
     }
 }

@@ -205,6 +205,7 @@ pub fn render_workflow_sidebar(
                                             format!("{err:#}"),
                                         );
                                     }
+                                    s.flush_asset_evictions(cx);
                                     cx.notify();
                                 });
                             }

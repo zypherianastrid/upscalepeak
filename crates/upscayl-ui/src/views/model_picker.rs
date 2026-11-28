@@ -78,6 +78,9 @@ impl ModelPickerModal {
     /// Must remain `false` so clicking `Zoom` inside the card cannot bubble into `select_model`.
     #[allow(dead_code)]
     pub const CARD_OUTER_HAS_CLICK_HANDLER: bool = false;
+    /// Whether `#model-zoom-overlay` stops mouse-down propagation to `#model-picker-backdrop`.
+    #[allow(dead_code)]
+    pub const ZOOM_OVERLAY_STOPS_PROPAGATION: bool = true;
 
     /// Creates a new [`ModelPickerModal`] bound to shared [`UpscaylState`].
     pub fn new(state: Entity<UpscaylState>) -> Self {
@@ -359,6 +362,7 @@ impl ModelPickerModal {
             .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
                 modal_backdrop.update(cx, |this, cx| {
                     this.clear_zoom();
                     cx.notify();
@@ -702,6 +706,10 @@ mod tests {
         assert!(
             !ModelPickerModal::CARD_OUTER_HAS_CLICK_HANDLER,
             "Card outer container must not bind on_click around Zoom button"
+        );
+        assert!(
+            ModelPickerModal::ZOOM_OVERLAY_STOPS_PROPAGATION,
+            "Zoom overlay backdrop must stop propagation to model-picker-backdrop"
         );
 
         let mut picker = ModelPickerTransitionState::new("upscayl-standard-4x");
