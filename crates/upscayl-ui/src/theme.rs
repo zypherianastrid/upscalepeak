@@ -1,5 +1,27 @@
-use gpui::{Global, Rgba, rgb, rgba};
+use gpui::{Global, Rgba, Window, rgb, rgba};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use upscayl_core::ThemeMode;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::core::BOOL;
+
+/// Applies Windows 11/10 DWM immersive dark titlebar attribute to a GPUI window's HWND.
+pub fn apply_window_dark_mode(window: &Window, is_dark: bool) {
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+            let enabled = BOOL::from(is_dark);
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &enabled as *const BOOL as *const _,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            }
+        }
+    }
+}
 
 /// Color token palette for the Studio UI theme.
 #[derive(Debug, Clone, Copy)]

@@ -1,0 +1,621 @@
+use gpui::{
+    Context, Entity, MouseButton, ObjectFit, Render, SharedString, Window, div, img, prelude::*,
+    px,
+};
+use upscayl_core::{BUILT_IN_MODELS, Language, infer_model_scale, tr};
+
+use crate::assets::EmbeddedAssets;
+use crate::components::{BadgeTone, ButtonVariant, studio_badge, studio_button};
+use crate::state::UpscaylState;
+use crate::theme::ThemeColors;
+
+/// Returns the localized display name for built-in models, or the raw stem for custom models.
+pub fn model_display_name(model_id: &str, lang: Language) -> String {
+    let key = format!("APP.MODEL_SELECTION.MODELS.{model_id}.NAME");
+    let localized = tr(lang, &key);
+    if localized.is_empty() {
+        model_id.to_string()
+    } else {
+        localized.to_string()
+    }
+}
+
+/// Returns the localized description for built-in models, or a generic custom-model label.
+pub fn model_description(model_id: &str, lang: Language) -> String {
+    let key = format!("APP.MODEL_SELECTION.MODELS.{model_id}.DESCRIPTION");
+    let localized = tr(lang, &key);
+    if localized.is_empty() {
+        "Custom NCNN model (.param + .bin)".to_string()
+    } else {
+        localized.to_string()
+    }
+}
+
+/// Modal dialog listing all 7 built-in models with Before/After `.webp` comparisons and custom models.
+pub struct ModelPickerModal {
+    state: Entity<UpscaylState>,
+    zoomed_model: Option<String>,
+}
+
+impl ModelPickerModal {
+    /// Creates a new [`ModelPickerModal`] bound to shared [`UpscaylState`].
+    pub fn new(state: Entity<UpscaylState>) -> Self {
+        Self {
+            state,
+            zoomed_model: None,
+        }
+    }
+
+    /// Returns `true` when the fullscreen Before/After zoom overlay is active.
+    pub fn has_zoomed_model(&self) -> bool {
+        self.zoomed_model.is_some()
+    }
+
+    /// Dismisses the fullscreen zoom preview overlay.
+    pub fn clear_zoom(&mut self) {
+        self.zoomed_model = None;
+    }
+
+    fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.set_model(model_id);
+            s.model_picker_open = false;
+            cx.notify();
+        });
+        self.zoomed_model = None;
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.zoomed_model = None;
+        self.state.update(cx, |s, cx| {
+            s.model_picker_open = false;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn render_built_in_card(
+        &self,
+        model_id: &str,
+        is_selected: bool,
+        lang: Language,
+        colors: &ThemeColors,
+        modal: &Entity<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let name = model_display_name(model_id, lang);
+        let desc = model_description(model_id, lang);
+        let native_scale = infer_model_scale(model_id);
+        let before_label = tr(lang, "APP.MODEL_SELECTION.BEFORE");
+        let after_label = tr(lang, "APP.MODEL_SELECTION.AFTER");
+        let zoom_label = tr(lang, "APP.MODEL_SELECTION.ZOOM");
+        let previews = EmbeddedAssets::model_comparison_paths(model_id);
+
+        let modal_for_card = modal.clone();
+        let modal_for_select = modal.clone();
+        let modal_for_zoom = modal.clone();
+        let id_for_card = model_id.to_string();
+        let id_for_select = model_id.to_string();
+        let id_for_zoom = model_id.to_string();
+
+        let border_col = if is_selected {
+            colors.accent_highlight
+        } else {
+            colors.border
+        };
+        let card_bg = if is_selected {
+            colors.accent_soft
+        } else {
+            colors.surface_bg
+        };
+        let hover_bg = colors.surface_hover;
+
+        div()
+            .id(SharedString::from(format!("model-card-{model_id}")))
+            .w_full()
+            .p_3()
+            .rounded_lg()
+            .bg(card_bg)
+            .border_1()
+            .border_color(border_col)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_, _, cx| {
+                let id = id_for_card.clone();
+                modal_for_card.update(cx, |this, cx| this.select_model(id, cx));
+            })
+            .flex()
+            .items_center()
+            .gap_3p5()
+            .when_some(previews, |row, (before_path, after_path)| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_none()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    img(before_path)
+                                        .w(px(112.0))
+                                        .h(px(86.0))
+                                        .object_fit(ObjectFit::Cover)
+                                        .rounded_md(),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.text_secondary)
+                                        .child(before_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    img(after_path)
+                                        .w(px(112.0))
+                                        .h(px(86.0))
+                                        .object_fit(ObjectFit::Cover)
+                                        .rounded_md(),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.accent_highlight)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(after_label),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(colors.text_primary)
+                                            .child(name),
+                                    )
+                                    .child(studio_badge(
+                                        format!("{native_scale}x"),
+                                        BadgeTone::Neutral,
+                                        colors,
+                                    ))
+                                    .when(is_selected, |r| {
+                                        r.child(studio_badge("Active", BadgeTone::Accent, colors))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.text_secondary)
+                            .child(desc),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pt_1()
+                            .child(studio_button(
+                                SharedString::from(format!("model-select-{model_id}")),
+                                if is_selected { "Selected" } else { "Select" },
+                                if is_selected {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                false,
+                                colors,
+                                move |_, cx| {
+                                    let id = id_for_select.clone();
+                                    modal_for_select.update(cx, |this, cx| this.select_model(id, cx));
+                                },
+                            ))
+                            .child(studio_button(
+                                SharedString::from(format!("model-zoom-{model_id}")),
+                                zoom_label,
+                                ButtonVariant::Ghost,
+                                false,
+                                colors,
+                                move |_, cx| {
+                                    let id = id_for_zoom.clone();
+                                    modal_for_zoom.update(cx, |this, cx| {
+                                        this.zoomed_model = Some(id);
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    fn render_zoom_overlay(
+        &self,
+        model_id: &str,
+        lang: Language,
+        colors: &ThemeColors,
+        modal: &Entity<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let name = model_display_name(model_id, lang);
+        let desc = model_description(model_id, lang);
+        let before_label = tr(lang, "APP.MODEL_SELECTION.BEFORE");
+        let after_label = tr(lang, "APP.MODEL_SELECTION.AFTER");
+        let close_label = tr(lang, "APP.DIALOG_BOX.CLOSE");
+        let previews = EmbeddedAssets::model_comparison_paths(model_id);
+
+        let modal_backdrop = modal.clone();
+        let modal_close = modal.clone();
+        let modal_select = modal.clone();
+        let id_select = model_id.to_string();
+
+        div()
+            .id("model-zoom-overlay")
+            .absolute()
+            .inset_0()
+            .bg(colors.overlay_backdrop)
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                modal_backdrop.update(cx, |this, cx| {
+                    this.zoomed_model = None;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .id("model-zoom-card")
+                    .w(px(940.0))
+                    .h(px(620.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded_xl()
+                    .bg(colors.modal_bg)
+                    .border_1()
+                    .border_color(colors.border_strong)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(colors.text_primary)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.text_secondary)
+                                            .child(desc),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(studio_button(
+                                        "model-zoom-select-btn",
+                                        "Select Model",
+                                        ButtonVariant::Primary,
+                                        false,
+                                        colors,
+                                        move |_, cx| {
+                                            let id = id_select.clone();
+                                            modal_select
+                                                .update(cx, |this, cx| this.select_model(id, cx));
+                                        },
+                                    ))
+                                    .child(studio_button(
+                                        "model-zoom-close-btn",
+                                        close_label,
+                                        ButtonVariant::Secondary,
+                                        false,
+                                        colors,
+                                        move |_, cx| {
+                                            modal_close.update(cx, |this, cx| {
+                                                this.zoomed_model = None;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            ),
+                    )
+                    .when_some(previews, |card, (before_path, after_path)| {
+                        card.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .p_2()
+                                        .rounded_lg()
+                                        .bg(colors.surface_bg)
+                                        .border_1()
+                                        .border_color(colors.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(studio_badge(before_label, BadgeTone::Neutral, colors))
+                                        .child(
+                                            img(before_path)
+                                                .flex_1()
+                                                .w_full()
+                                                .min_h_0()
+                                                .object_fit(ObjectFit::Contain)
+                                                .rounded_md(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .p_2()
+                                        .rounded_lg()
+                                        .bg(colors.surface_bg)
+                                        .border_1()
+                                        .border_color(colors.accent_highlight)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(studio_badge(after_label, BadgeTone::Accent, colors))
+                                        .child(
+                                            img(after_path)
+                                                .flex_1()
+                                                .w_full()
+                                                .min_h_0()
+                                                .object_fit(ObjectFit::Contain)
+                                                .rounded_md(),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+    }
+}
+
+impl Render for ModelPickerModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.global::<crate::theme::StudioTheme>().colors;
+        let state_snapshot = self.state.read(cx);
+        let lang = state_snapshot.settings.language;
+        let active_model = state_snapshot.settings.model.clone();
+        let custom_models = state_snapshot.custom_models.clone();
+        let modal_title = state_snapshot.t("APP.MODEL_SELECTION.DESCRIPTION");
+        let custom_section_title = state_snapshot.t("APP.MODEL_SELECTION.IMPORTED_CUSTOM_MODELS");
+        let close_label = state_snapshot.t("APP.DIALOG_BOX.CLOSE");
+
+        let modal_entity = cx.entity().clone();
+        let modal_for_backdrop = modal_entity.clone();
+        let modal_for_close = modal_entity.clone();
+
+        div()
+            .id("model-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(colors.overlay_backdrop)
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                modal_for_backdrop.update(cx, |this, cx| this.close_modal(cx));
+            })
+            .child(
+                div()
+                    .id("model-picker-dialog")
+                    .w(px(780.0))
+                    .h(px(640.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded_xl()
+                    .bg(colors.modal_bg)
+                    .border_1()
+                    .border_color(colors.border_strong)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3p5()
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(colors.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(colors.text_primary)
+                                            .child(modal_title),
+                                    )
+                                    .child(studio_badge(
+                                        format!("{} Built-in", BUILT_IN_MODELS.len()),
+                                        BadgeTone::Neutral,
+                                        &colors,
+                                    )),
+                            )
+                            .child(studio_button(
+                                "model-picker-close",
+                                close_label,
+                                ButtonVariant::Secondary,
+                                false,
+                                &colors,
+                                move |_, cx| {
+                                    modal_for_close.update(cx, |this, cx| this.close_modal(cx));
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("model-picker-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(BUILT_IN_MODELS.iter().map(|model_id| {
+                                let is_selected = active_model == *model_id;
+                                self.render_built_in_card(
+                                    model_id,
+                                    is_selected,
+                                    lang,
+                                    &colors,
+                                    &modal_entity,
+                                )
+                            }))
+                            .when(!custom_models.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .pt_2()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(colors.text_secondary)
+                                                .child(custom_section_title),
+                                        )
+                                        .children(custom_models.into_iter().map(|custom_id| {
+                                            let is_selected = active_model == custom_id;
+                                            let scale = infer_model_scale(&custom_id);
+                                            let modal_custom = modal_entity.clone();
+                                            let chosen_id = custom_id.clone();
+                                            let hover_bg = colors.surface_hover;
+
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "custom-model-{custom_id}"
+                                                )))
+                                                .w_full()
+                                                .p_3()
+                                                .rounded_lg()
+                                                .bg(if is_selected {
+                                                    colors.accent_soft
+                                                } else {
+                                                    colors.surface_bg
+                                                })
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    colors.accent_highlight
+                                                } else {
+                                                    colors.border
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(move |_, _, cx| {
+                                                    let id = chosen_id.clone();
+                                                    modal_custom.update(cx, |this, cx| {
+                                                        this.select_model(id, cx)
+                                                    });
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(colors.text_primary)
+                                                                .child(custom_id),
+                                                        )
+                                                        .child(studio_badge(
+                                                            format!("{scale}x"),
+                                                            BadgeTone::Neutral,
+                                                            &colors,
+                                                        )),
+                                                )
+                                                .child(studio_badge(
+                                                    if is_selected { "Active" } else { "Custom" },
+                                                    if is_selected {
+                                                        BadgeTone::Accent
+                                                    } else {
+                                                        BadgeTone::Neutral
+                                                    },
+                                                    &colors,
+                                                ))
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(self.zoomed_model.as_deref(), |root, zoomed_id| {
+                root.child(self.render_zoom_overlay(zoomed_id, lang, &colors, &modal_entity))
+            })
+    }
+}

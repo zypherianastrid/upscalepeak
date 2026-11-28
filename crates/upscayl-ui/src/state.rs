@@ -5,9 +5,12 @@ use anyhow::{Result, bail};
 use gpui::Context;
 use upscayl_core::{
     AppSettings, BUILT_IN_MODELS, BatchJobConfig, DoubleJobConfig, Language, RuntimePaths,
-    SingleJobConfig, SystemSpecs, ThemeMode, UpscaleEvent, UpscaylRunner, collect_system_info,
-    resolve_runtime_paths, scan_custom_models, tr,
+    SaveFormat, SingleJobConfig, SystemSpecs, ThemeMode, UpscaleEvent, UpscaylRunner,
+    collect_system_info, resolve_runtime_paths, scan_custom_models, tr,
 };
+
+use crate::clipboard::is_supported_image_path;
+use crate::notifications::send_system_notification;
 
 const MAX_LOG_LINES: usize = 500;
 const MAX_TOASTS: usize = 4;
@@ -222,6 +225,174 @@ impl UpscaylState {
         }
     }
 
+    /// Logs persistence failures instead of silently dropping errors.
+    pub fn persist_settings_logged(&mut self) {
+        if let Err(err) = self.save_settings() {
+            self.push_log(format!("Warning: failed to save settings: {err:#}"));
+        }
+    }
+
+    /// Updates output image format, clearing JPG recommendation banner once JPG is chosen.
+    pub fn set_save_format(&mut self, format: SaveFormat) {
+        self.settings.save_image_as = format;
+        if format == SaveFormat::Jpg {
+            self.show_jpg_recommendation = false;
+        }
+        self.persist_settings_logged();
+    }
+
+    /// Toggles EXIF/metadata preservation and triggers JPG recommendation when enabled on PNG/WEBP.
+    pub fn toggle_copy_metadata(&mut self, enabled: bool) {
+        self.settings.copy_metadata = enabled;
+        self.show_jpg_recommendation =
+            enabled && self.settings.save_image_as != SaveFormat::Jpg;
+        self.persist_settings_logged();
+    }
+
+    /// Validates image extension, reads dimensions, and sets [`Self::selected_image`].
+    pub fn load_image_from_path(&mut self, path: PathBuf) -> Result<()> {
+        if !is_supported_image_path(&path) {
+            bail!("{}", self.t("ERRORS.INVALID_IMAGE_ERROR.DESCRIPTION"));
+        }
+        if !path.is_file() {
+            bail!("Image file does not exist: {}", path.display());
+        }
+        let dims = image::image_dimensions(&path)
+            .ok()
+            .map(|(width, height)| ImageDimensions { width, height });
+        self.push_log(format!("Loaded image: {}", path.display()));
+        self.set_selected_image(path, dims);
+        Ok(())
+    }
+
+    /// Validates preconditions before starting an upscale job, returning `(title_key, desc_key)`.
+    pub fn validate_ready_to_upscale(&self) -> std::result::Result<(), (&'static str, &'static str)> {
+        if self.settings.batch_mode {
+            if self.selected_batch_dir.is_none() {
+                return Err((
+                    "APP.FILE_SELECTION.BATCH_MODE_TYPE",
+                    "APP.RIGHT_PANE_INFO.SELECT_FOLDER",
+                ));
+            }
+        } else if self.selected_image.is_none() {
+            return Err((
+                "ERRORS.NO_IMAGE_ERROR.TITLE",
+                "ERRORS.NO_IMAGE_ERROR.DESCRIPTION",
+            ));
+        }
+
+        if self.effective_output_dir().is_none() {
+            return Err((
+                "ERRORS.NO_OUTPUT_FOLDER_ERROR.TITLE",
+                "ERRORS.NO_OUTPUT_FOLDER_ERROR.DESCRIPTION",
+            ));
+        }
+
+        if self.runtime_paths.is_none() {
+            return Err((
+                "ERRORS.EXCEPTION_ERROR.TITLE",
+                "ERRORS.EXCEPTION_ERROR.DESCRIPTION",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Formats `W×H → W_out×H_out` resolution preview text.
+    pub fn format_resolution_preview(input: ImageDimensions, output: ImageDimensions) -> String {
+        format!("{}×{} → {}×{}", input.width, input.height, output.width, output.height)
+    }
+
+    /// Selects the active AI model identifier and persists settings.
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.settings.model = model.into();
+        self.persist_settings_logged();
+    }
+
+    /// Updates upscale factor (`1..=16`) and persists settings.
+    pub fn set_scale(&mut self, scale: u8) {
+        self.settings.scale = scale.clamp(1, 16);
+        self.persist_settings_logged();
+    }
+
+    /// Updates Double Upscayl toggle (ignored in batch mode) and persists settings.
+    pub fn set_double_upscayl(&mut self, enabled: bool) {
+        self.settings.double_upscayl = enabled && !self.settings.batch_mode;
+        self.persist_settings_logged();
+    }
+
+    /// Updates lossy/lossless compression slider (`0..=100`) and persists settings.
+    pub fn set_compression(&mut self, compression: u8) {
+        self.settings.compression = compression.min(100);
+        self.persist_settings_logged();
+    }
+
+    /// Updates custom width enablement and persists settings.
+    pub fn set_use_custom_width(&mut self, enabled: bool) {
+        self.settings.use_custom_width = enabled;
+        self.persist_settings_logged();
+    }
+
+    /// Parses and applies custom output width from numeric input text.
+    pub fn set_custom_width_text(&mut self, raw: &str) {
+        self.settings.custom_width = raw.trim().parse::<u32>().ok().filter(|&w| w > 0);
+        self.persist_settings_logged();
+    }
+
+    /// Updates Vulkan GPU ID selection string and persists settings.
+    pub fn set_gpu_id(&mut self, gpu_id: impl Into<String>) {
+        self.settings.gpu_id = gpu_id.into().trim().to_string();
+        self.persist_settings_logged();
+    }
+
+    /// Parses and applies custom tile size (`0` = automatic) from numeric input text.
+    pub fn set_tile_size_text(&mut self, raw: &str) {
+        self.settings.tile_size = raw.trim().parse::<u32>().unwrap_or(0);
+        self.persist_settings_logged();
+    }
+
+    /// Updates TTA mode toggle and persists settings.
+    pub fn set_tta_mode(&mut self, enabled: bool) {
+        self.settings.tta_mode = enabled;
+        self.persist_settings_logged();
+    }
+
+    /// Updates overwrite toggle and persists settings.
+    pub fn set_overwrite(&mut self, enabled: bool) {
+        self.settings.overwrite = enabled;
+        self.persist_settings_logged();
+    }
+
+    /// Updates remember-output-folder toggle and synchronizes `saved_output_folder`.
+    pub fn set_save_output_folder(&mut self, enabled: bool) {
+        self.settings.save_output_folder = enabled;
+        if enabled {
+            if let Some(dir) = self.output_dir.clone() {
+                self.settings.saved_output_folder = Some(dir);
+            }
+        } else {
+            self.settings.saved_output_folder = None;
+        }
+        self.persist_settings_logged();
+    }
+
+    /// Updates turn-off-notifications toggle and persists settings.
+    pub fn set_turn_off_notifications(&mut self, turn_off: bool) {
+        self.settings.turn_off_notifications = turn_off;
+        self.persist_settings_logged();
+    }
+
+    /// Clears custom models folder and reverts to built-in models if a custom model was active.
+    pub fn clear_custom_models(&mut self) {
+        self.settings.custom_models_dir = None;
+        self.custom_models.clear();
+        self.rebuild_available_models();
+        if !self.available_models.contains(&self.settings.model) {
+            self.settings.model = BUILT_IN_MODELS[0].to_string();
+        }
+        self.persist_settings_logged();
+    }
+
     /// Resets settings to defaults on disk and in memory.
     #[allow(dead_code)]
     pub fn reset_settings(&mut self) -> Result<()> {
@@ -243,14 +414,13 @@ impl UpscaylState {
     /// Updates theme selection and persists if configured.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.settings.theme = theme;
-        let _ = self.save_settings();
+        self.persist_settings_logged();
     }
 
     /// Updates UI language and persists if configured.
-    #[allow(dead_code)]
     pub fn set_language(&mut self, language: Language) {
         self.settings.language = language;
-        let _ = self.save_settings();
+        self.persist_settings_logged();
     }
 
     /// Switches between single-image and batch-folder modes, clearing incompatible double-upscayl state.
@@ -259,11 +429,10 @@ impl UpscaylState {
         if batch_mode {
             self.settings.double_upscayl = false;
         }
-        let _ = self.save_settings();
+        self.persist_settings_logged();
     }
 
     /// Selects a single input image and clears prior output state.
-    #[allow(dead_code)]
     pub fn set_selected_image(&mut self, path: PathBuf, dims: Option<ImageDimensions>) {
         self.selected_image = Some(path);
         self.selected_image_dims = dims;
@@ -272,7 +441,6 @@ impl UpscaylState {
     }
 
     /// Selects a batch input directory and clears prior output state.
-    #[allow(dead_code)]
     pub fn set_selected_batch_dir(&mut self, dir: PathBuf) {
         self.selected_batch_dir = Some(dir);
         self.last_output_path = None;
@@ -280,12 +448,11 @@ impl UpscaylState {
     }
 
     /// Sets the explicit output folder and remembers it when `save_output_folder` is enabled.
-    #[allow(dead_code)]
     pub fn set_output_dir(&mut self, dir: PathBuf) {
         self.output_dir = Some(dir.clone());
         if self.settings.save_output_folder {
             self.settings.saved_output_folder = Some(dir);
-            let _ = self.save_settings();
+            self.persist_settings_logged();
         }
     }
 
@@ -304,7 +471,7 @@ impl UpscaylState {
         } else {
             self.selected_image
                 .as_ref()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .and_then(|p| p.parent().filter(|parent| !parent.as_os_str().is_empty()).map(Path::to_path_buf))
         }
     }
 
@@ -339,7 +506,7 @@ impl UpscaylState {
         self.custom_models = found.clone();
         self.settings.custom_models_dir = Some(dir.to_path_buf());
         self.rebuild_available_models();
-        let _ = self.save_settings();
+        self.persist_settings_logged();
         Ok(found)
     }
 
@@ -473,7 +640,12 @@ impl UpscaylState {
                             self.settings.total_double_upscayls.saturating_add(1);
                     }
                 }
-                let _ = self.save_settings();
+                if !self.settings.batch_mode {
+                    self.upscaled_image_dims = image::image_dimensions(&out_path)
+                        .ok()
+                        .map(|(width, height)| ImageDimensions { width, height });
+                }
+                self.persist_settings_logged();
                 self.push_log(format!("Done: {}", out_path.display()));
                 let title = self.t("APP.PROGRESS.SUCCESS_TITLE").to_string();
                 self.push_toast(ToastKind::Success, title, out_path.display().to_string());
@@ -586,18 +758,52 @@ impl UpscaylState {
         };
 
         cx.spawn(async move |this, cx| {
+            let mut saw_terminal = false;
             while let Ok(event) = rx.recv_async().await {
                 let is_terminal = matches!(
                     event,
                     UpscaleEvent::Done(_) | UpscaleEvent::Error(_) | UpscaleEvent::Cancelled
                 );
+                if is_terminal {
+                    saw_terminal = true;
+                }
+                let notify_payload = match &event {
+                    UpscaleEvent::Done(out_path) => Some((true, out_path.display().to_string())),
+                    UpscaleEvent::Error(msg) => Some((false, msg.clone())),
+                    _ => None,
+                };
                 let update_res = this.update(cx, |state, cx| {
                     state.apply_upscale_event(event);
+                    if let Some((is_success, body)) = notify_payload {
+                        let title = if is_success {
+                            state.t("APP.PROGRESS.SUCCESS_TITLE")
+                        } else {
+                            state.t("ERRORS.GENERIC_ERROR.TITLE")
+                        };
+                        send_system_notification(
+                            state.settings.turn_off_notifications,
+                            title,
+                            &body,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 });
                 if update_res.is_err() || is_terminal {
                     break;
                 }
+            }
+            if !saw_terminal {
+                let _ = this.update(cx, |state, cx| {
+                    if state.progress.active {
+                        state.progress.active = false;
+                        state.active_job_started_at = None;
+                        state.push_log(
+                            "Warning: upscale worker channel disconnected unexpectedly",
+                        );
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -720,5 +926,167 @@ mod tests {
         assert!(!state.progress.active);
         assert_eq!(state.toasts.len(), 1);
         assert_eq!(state.toasts[0].kind, ToastKind::Error);
+    }
+
+    #[test]
+    fn test_copy_metadata_triggers_jpg_recommendation_and_format_clears_it() {
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        assert_eq!(state.settings.save_image_as, SaveFormat::Png);
+        assert!(!state.show_jpg_recommendation);
+
+        state.toggle_copy_metadata(true);
+        assert!(state.settings.copy_metadata);
+        assert!(state.show_jpg_recommendation);
+
+        state.set_save_format(SaveFormat::Jpg);
+        assert_eq!(state.settings.save_image_as, SaveFormat::Jpg);
+        assert!(!state.show_jpg_recommendation);
+
+        state.toggle_copy_metadata(false);
+        assert!(!state.settings.copy_metadata);
+        assert!(!state.show_jpg_recommendation);
+
+        state.set_save_format(SaveFormat::Webp);
+        state.toggle_copy_metadata(true);
+        assert!(state.show_jpg_recommendation);
+    }
+
+    #[test]
+    fn test_validate_ready_to_upscale_guards_missing_inputs_and_outputs() {
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        assert_eq!(
+            state.validate_ready_to_upscale(),
+            Err((
+                "ERRORS.NO_IMAGE_ERROR.TITLE",
+                "ERRORS.NO_IMAGE_ERROR.DESCRIPTION"
+            ))
+        );
+
+        state.set_batch_mode(true);
+        assert_eq!(
+            state.validate_ready_to_upscale(),
+            Err((
+                "APP.FILE_SELECTION.BATCH_MODE_TYPE",
+                "APP.RIGHT_PANE_INFO.SELECT_FOLDER"
+            ))
+        );
+
+        state.set_batch_mode(false);
+        state.selected_image = Some(PathBuf::from("photo.png"));
+        // File at relative root has empty parent; clear output_dir to test missing output guard
+        state.selected_image = Some(PathBuf::from(r"\\?\"));
+        state.output_dir = None;
+        assert_eq!(
+            state.validate_ready_to_upscale(),
+            Err((
+                "ERRORS.NO_OUTPUT_FOLDER_ERROR.TITLE",
+                "ERRORS.NO_OUTPUT_FOLDER_ERROR.DESCRIPTION"
+            ))
+        );
+
+        state.set_selected_image(PathBuf::from(r"C:\Photos\photo.png"), None);
+        state.runtime_paths = Some(RuntimePaths {
+            bin_path: PathBuf::from("upscayl-bin.exe"),
+            models_dir: PathBuf::from("models"),
+            is_installed: false,
+        });
+        assert_eq!(state.validate_ready_to_upscale(), Ok(()));
+    }
+
+    #[test]
+    fn test_resolution_preview_formatting_and_double_custom_width_math() {
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        let input = ImageDimensions {
+            width: 1920,
+            height: 1080,
+        };
+        state.set_selected_image(PathBuf::from(r"C:\Photos\hero.png"), Some(input));
+        state.settings.scale = 4;
+        let out_single = state.predicted_output_dims().unwrap();
+        assert_eq!(
+            UpscaylState::format_resolution_preview(input, out_single),
+            "1920×1080 → 7680×4320"
+        );
+
+        state.settings.double_upscayl = true;
+        let out_double = state.predicted_output_dims().unwrap();
+        assert_eq!(
+            UpscaylState::format_resolution_preview(input, out_double),
+            "1920×1080 → 30720×17280"
+        );
+
+        state.settings.use_custom_width = true;
+        state.settings.custom_width = Some(3840);
+        let out_custom = state.predicted_output_dims().unwrap();
+        assert_eq!(
+            UpscaylState::format_resolution_preview(input, out_custom),
+            "1920×1080 → 3840×2160"
+        );
+    }
+
+    #[test]
+    fn test_persist_settings_logged_records_error_without_panicking() {
+        let bad_dir = std::env::temp_dir().join(format!("upscayl_bad_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bad_dir);
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        // Passing an existing directory path as the settings file forces a write error on Windows.
+        let mut state =
+            UpscaylState::with_settings_for_test(AppSettings::default(), Some(bad_dir.clone()));
+        state.persist_settings_logged();
+        assert!(
+            state
+                .logs
+                .iter()
+                .any(|line| line.contains("failed to save settings")),
+            "Expected settings save error in logs: {:?}",
+            state.logs
+        );
+        let _ = std::fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn test_load_image_from_path_and_numeric_settings_helpers() {
+        let dir = std::env::temp_dir().join(format!("upscayl_load_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("sample.png");
+        let img_buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(img_buf)
+            .save(&png_path)
+            .unwrap();
+
+        let bad_ext = dir.join("doc.txt");
+        std::fs::write(&bad_ext, b"nope").unwrap();
+
+        let mut state = UpscaylState::with_settings_for_test(AppSettings::default(), None);
+        assert!(state.load_image_from_path(bad_ext).is_err());
+        assert!(state.load_image_from_path(dir.join("missing.png")).is_err());
+
+        state.load_image_from_path(png_path.clone()).unwrap();
+        assert_eq!(state.selected_image, Some(png_path));
+        assert_eq!(
+            state.selected_image_dims,
+            Some(ImageDimensions {
+                width: 4,
+                height: 3
+            })
+        );
+
+        state.set_custom_width_text("2048");
+        assert_eq!(state.settings.custom_width, Some(2048));
+        state.set_custom_width_text("0");
+        assert_eq!(state.settings.custom_width, None);
+
+        state.set_tile_size_text("128");
+        assert_eq!(state.settings.tile_size, 128);
+        state.set_tile_size_text("");
+        assert_eq!(state.settings.tile_size, 0);
+
+        state.set_gpu_id(" 0,1 ");
+        assert_eq!(state.settings.gpu_id, "0,1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

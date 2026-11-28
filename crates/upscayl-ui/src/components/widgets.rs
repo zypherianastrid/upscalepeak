@@ -372,6 +372,69 @@ pub enum BadgeTone {
     Danger,
 }
 
+/// Option entry for [`studio_segmented`].
+#[derive(Debug, Clone)]
+pub struct SegmentedOption {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub active: bool,
+}
+
+/// Renders a compact horizontal segmented pill control.
+pub fn studio_segmented(
+    id: impl Into<SharedString>,
+    options: Vec<SegmentedOption>,
+    disabled: bool,
+    colors: &ThemeColors,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_select: Rc<dyn Fn(usize, &mut Window, &mut App)> = Rc::new(on_select);
+    let container_bg = colors.surface_bg;
+    let border_col = colors.border;
+    let active_bg = colors.accent;
+    let active_fg = colors.accent_text;
+    let inactive_fg = colors.text_secondary;
+    let hover_bg = colors.surface_hover;
+
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded_lg()
+        .bg(container_bg)
+        .border_1()
+        .border_color(border_col)
+        .when(disabled, |d| d.opacity(0.5))
+        .children(options.into_iter().enumerate().map(|(idx, opt)| {
+            let cb = Rc::clone(&on_select);
+            let mut btn = div()
+                .id(opt.id)
+                .px_2p5()
+                .py(px(4.0))
+                .rounded_md()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(opt.label);
+
+            if opt.active {
+                btn = btn.bg(active_bg).text_color(active_fg);
+            } else {
+                btn = btn.text_color(inactive_fg);
+            }
+
+            if disabled {
+                btn.cursor_default()
+            } else {
+                btn.cursor_pointer()
+                    .when(!opt.active, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_click(move |_, window, cx| cb(idx, window, cx))
+            }
+        }))
+        .into_any_element()
+}
+
 /// Renders a Studio-styled interactive button.
 pub fn studio_button(
     id: impl Into<SharedString>,
@@ -1315,6 +1378,8 @@ impl Render for StudioTextInput {
             .flex()
             .items_center()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .key_context("StudioTextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
