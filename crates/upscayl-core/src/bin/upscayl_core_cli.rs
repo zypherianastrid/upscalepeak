@@ -241,12 +241,36 @@ fn run_dump_args(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn run_single(args: &[String]) -> Result<()> {
-    let parsed = parse_job_flags(args, "--run-single")?;
+fn resolve_paths_with_custom_models(
+    custom_models_dir: Option<PathBuf>,
+) -> Result<upscayl_core::RuntimePaths> {
     let mut paths = resolve_runtime_paths()?;
-    if let Some(custom_dir) = parsed.custom_models_dir {
+    if let Some(custom_dir) = custom_models_dir {
         paths.models_dir = custom_dir;
     }
+    Ok(paths)
+}
+
+fn execute_and_stream_events(rx: flume::Receiver<UpscaleEvent>) -> Result<()> {
+    let mut terminal_error: Option<String> = None;
+    for event in rx {
+        println!("{}", serde_json::to_string(&event)?);
+        match event {
+            UpscaleEvent::Error(msg) => terminal_error = Some(msg),
+            UpscaleEvent::Cancelled => terminal_error = Some("Upscale cancelled".to_string()),
+            _ => {}
+        }
+    }
+
+    if let Some(err) = terminal_error {
+        bail!("{err}");
+    }
+    Ok(())
+}
+
+fn run_single(args: &[String]) -> Result<()> {
+    let parsed = parse_job_flags(args, "--run-single")?;
+    let paths = resolve_paths_with_custom_models(parsed.custom_models_dir)?;
 
     let job = SingleJobConfig {
         image_path: parsed.input,
@@ -265,21 +289,53 @@ fn run_single(args: &[String]) -> Result<()> {
 
     let runner = UpscaylRunner::new();
     let rx = runner.start_single(&paths, job)?;
-    let mut terminal_error: Option<String> = None;
+    execute_and_stream_events(rx)
+}
 
-    for event in rx {
-        println!("{}", serde_json::to_string(&event)?);
-        match event {
-            UpscaleEvent::Error(msg) => terminal_error = Some(msg),
-            UpscaleEvent::Cancelled => terminal_error = Some("Upscale cancelled".to_string()),
-            _ => {}
-        }
-    }
+fn run_double(args: &[String]) -> Result<()> {
+    let parsed = parse_job_flags(args, "--run-double")?;
+    let paths = resolve_paths_with_custom_models(parsed.custom_models_dir)?;
 
-    if let Some(err) = terminal_error {
-        bail!("{err}");
-    }
-    Ok(())
+    let job = DoubleJobConfig {
+        image_path: parsed.input,
+        output_dir: parsed.output_dir,
+        model: parsed.model,
+        scale: parsed.scale,
+        gpu_id: parsed.gpu_id,
+        format: parsed.format,
+        custom_width: parsed.custom_width,
+        tile_size: parsed.tile_size,
+        compression: parsed.compression,
+        tta_mode: parsed.tta_mode,
+        copy_metadata: parsed.copy_metadata,
+    };
+
+    let runner = UpscaylRunner::new();
+    let rx = runner.start_double(&paths, job)?;
+    execute_and_stream_events(rx)
+}
+
+fn run_batch(args: &[String]) -> Result<()> {
+    let parsed = parse_job_flags(args, "--run-batch")?;
+    let paths = resolve_paths_with_custom_models(parsed.custom_models_dir)?;
+
+    let job = BatchJobConfig {
+        batch_folder_path: parsed.input,
+        output_dir: parsed.output_dir,
+        model: parsed.model,
+        scale: parsed.scale,
+        gpu_id: parsed.gpu_id,
+        format: parsed.format,
+        custom_width: parsed.custom_width,
+        tile_size: parsed.tile_size,
+        compression: parsed.compression,
+        tta_mode: parsed.tta_mode,
+        copy_metadata: parsed.copy_metadata,
+    };
+
+    let runner = UpscaylRunner::new();
+    let rx = runner.start_batch(&paths, job)?;
+    execute_and_stream_events(rx)
 }
 
 fn run() -> Result<()> {
@@ -290,6 +346,8 @@ fn run() -> Result<()> {
              Options:\n  \
              --dump-args --mode <single|double|batch> --input <path> --output-dir <path> [options]\n  \
              --run-single --input <path> --output-dir <path> [options]\n  \
+             --run-double --input <path> --output-dir <path> [options]\n  \
+             --run-batch --input <dir> --output-dir <path> [options]\n  \
              --scan-models <dir>\n  \
              --check-i18n\n  \
              --sysinfo"
@@ -303,6 +361,14 @@ fn run() -> Result<()> {
 
     if args.iter().any(|a| a == "--run-single") {
         return run_single(&args);
+    }
+
+    if args.iter().any(|a| a == "--run-double") {
+        return run_double(&args);
+    }
+
+    if args.iter().any(|a| a == "--run-batch") {
+        return run_batch(&args);
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--scan-models") {

@@ -210,3 +210,80 @@ def test_run_single_copy_metadata_preserves_exif_to_jpg_and_png(tmp_path):
     exif_chunks = [payload for ctype, payload in png_chunks if ctype == b"eXIf"]
     assert len(exif_chunks) == 1
     assert b"UpscaylCamera" in exif_chunks[0]
+
+
+def test_run_batch_copies_metadata_and_skips_sidecar_files(tmp_path):
+    batch_in = tmp_path / "batch_in"
+    batch_in.mkdir()
+    src_img = batch_in / "photo.jpeg"
+    inject_synthetic_exif_into_jpeg(SAMPLE_JPEG, src_img, b"BatchSidecarCam")
+
+    # Sidecars whose stem matches `photo` must be ignored when pairing metadata
+    (batch_in / "photo.xmp").write_text("<x:xmpmeta/>", encoding="utf-8")
+    (batch_in / "photo.txt").write_text("notes", encoding="utf-8")
+    (batch_in / "photo.json").write_text("{}", encoding="utf-8")
+    (batch_in / "photo.aae").write_text("aae", encoding="utf-8")
+
+    batch_out_parent = tmp_path / "batch_out"
+    res = subprocess.run(
+        [
+            str(CLI), "--run-batch",
+            "--input", str(batch_in),
+            "--output-dir", str(batch_out_parent),
+            "--model", "upscayl-lite-4x",
+            "--scale", "4",
+            "--format", "png",
+            "--copy-metadata",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    events = parse_event_lines(res.stdout)
+    event_types = [e["type"] for e in events]
+    assert event_types[0] == "started"
+    assert "batch_file_done" in event_types
+    assert not any(e["type"] == "metadata_warning" for e in events), events
+    assert event_types[-1] == "done"
+
+    out_dir = Path(events[-1]["data"])
+    assert out_dir.is_dir()
+    out_pngs = list(out_dir.glob("*.png"))
+    assert len(out_pngs) == 1
+    pw, ph, png_chunks = parse_png_dimensions_and_chunks(out_pngs[0].read_bytes())
+    assert (pw, ph) == (1024, 1024)
+    exif_chunks = [payload for ctype, payload in png_chunks if ctype == b"eXIf"]
+    assert len(exif_chunks) == 1
+    assert b"BatchSidecarCam" in exif_chunks[0]
+
+
+def test_run_double_upscales_two_passes_and_preserves_metadata(tmp_path):
+    exif_src = tmp_path / "double_src.jpeg"
+    inject_synthetic_exif_into_jpeg(SAMPLE_JPEG, exif_src, b"DoublePassCam")
+
+    out_dir = tmp_path / "double_out"
+    res = subprocess.run(
+        [
+            str(CLI), "--run-double",
+            "--input", str(exif_src),
+            "--output-dir", str(out_dir),
+            "--model", "upscayl-lite-4x",
+            "--scale", "2",
+            "--format", "jpg",
+            "--copy-metadata",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    events = parse_event_lines(res.stdout)
+    event_types = [e["type"] for e in events]
+    assert event_types[0] == "started"
+    phases = [e["data"] for e in events if e["type"] == "phase"]
+    assert "pass1" in phases and "pass2" in phases
+    assert not any(e["type"] == "metadata_warning" for e in events), events
+    assert event_types[-1] == "done"
+
+    out_file = Path(events[-1]["data"])
+    assert out_file.is_file()
+    jw, jh, jpg_segs = parse_jpeg_dimensions_and_segments(out_file.read_bytes())
+    assert (jw, jh) == (1024, 1024)
+    exif_segs = [p for m, p in jpg_segs if m == 0xE1 and p.startswith(b"Exif\x00\x00")]
+    assert len(exif_segs) == 1
+    assert b"DoublePassCam" in exif_segs[0]

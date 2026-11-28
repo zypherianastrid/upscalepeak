@@ -592,6 +592,17 @@ fn read_delimited_lines<R: Read, F: FnMut(&str)>(reader: &mut R, mut on_line: F)
     }
 }
 
+fn is_supported_metadata_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "jfif" | "webp"
+            )
+        })
+}
+
 fn copy_batch_metadata(src_dir: &Path, dst_dir: &Path, tx: &flume::Sender<UpscaleEvent>) {
     let Ok(src_entries) = fs::read_dir(src_dir) else {
         return;
@@ -599,7 +610,7 @@ fn copy_batch_metadata(src_dir: &Path, dst_dir: &Path, tx: &flume::Sender<Upscal
     let mut src_by_stem: HashMap<String, PathBuf> = HashMap::new();
     for entry in src_entries.flatten() {
         let p = entry.path();
-        if p.is_file() {
+        if p.is_file() && is_supported_metadata_image(&p) {
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 src_by_stem.insert(stem.to_string(), p);
             }
@@ -921,5 +932,279 @@ mod tests {
             let _ = c.wait();
         }
         runner.state.finish_job();
+    }
+
+    fn test_minimal_exif_bytes() -> img_parts::Bytes {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(b"Upscayl\0");
+        img_parts::Bytes::from(tiff)
+    }
+
+    fn encode_tiny_png() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        cur.into_inner()
+    }
+
+    fn encode_tiny_jpeg_with_exif() -> Vec<u8> {
+        use img_parts::ImageEXIF;
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, image::ImageFormat::Jpeg).unwrap();
+        let mut jpg = img_parts::jpeg::Jpeg::from_bytes(img_parts::Bytes::from(cur.into_inner())).unwrap();
+        jpg.set_exif(Some(test_minimal_exif_bytes()));
+        let mut out = Vec::new();
+        jpg.encoder().write_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn test_copy_batch_metadata_skips_sidecars_and_warns_on_corrupt_destination() {
+        use img_parts::ImageEXIF;
+
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_runner_batch_meta_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // Source photo with EXIF + sidecars sorted lexicographically after `.jpg`
+        fs::write(src_dir.join("photo.jpg"), encode_tiny_jpeg_with_exif()).unwrap();
+        fs::write(src_dir.join("photo.xmp"), b"<xmp/>").unwrap();
+        fs::write(src_dir.join("photo.txt"), b"notes").unwrap();
+        fs::write(src_dir.join("photo.json"), b"{}").unwrap();
+        fs::write(src_dir.join("photo.aae"), b"aae").unwrap();
+        fs::write(dst_dir.join("photo.png"), encode_tiny_png()).unwrap();
+
+        // Second pair whose destination image is corrupt -> must emit MetadataWarning
+        fs::write(src_dir.join("corrupt.jpg"), encode_tiny_jpeg_with_exif()).unwrap();
+        fs::write(dst_dir.join("corrupt.png"), b"not-a-valid-png").unwrap();
+
+        let (tx, rx) = flume::unbounded();
+        copy_batch_metadata(&src_dir, &dst_dir, &tx);
+        drop(tx);
+
+        let events: Vec<UpscaleEvent> = rx.iter().collect();
+        let parsed_png =
+            img_parts::png::Png::from_bytes(img_parts::Bytes::from(fs::read(dst_dir.join("photo.png")).unwrap()))
+                .unwrap();
+        assert_eq!(
+            parsed_png.exif().as_deref(),
+            Some(test_minimal_exif_bytes().as_ref()),
+            "Sidecar files must not overwrite source image in stem map"
+        );
+        assert_eq!(
+            events.len(),
+            1,
+            "Expected exactly 1 MetadataWarning for corrupt.png, got: {events:?}"
+        );
+        assert!(matches!(
+            &events[0],
+            UpscaleEvent::MetadataWarning(msg) if msg.contains("corrupt.png")
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_start_double_runs_two_passes_and_supports_cancellation() {
+        use img_parts::ImageEXIF;
+
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_runner_double_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_img = dir.join("input.jpg");
+        fs::write(&src_img, encode_tiny_jpeg_with_exif()).unwrap();
+        let template_png = dir.join("template.png");
+        fs::write(&template_png, encode_tiny_png()).unwrap();
+
+        let mock_bin = dir.join("mock_double.cmd");
+        fs::write(
+            &mock_bin,
+            "@echo off\r\n\
+             set \"TPL=%~dp0template.png\"\r\n\
+             set \"OUT=\"\r\n\
+             :loop\r\n\
+             if \"%~1\"==\"\" goto done\r\n\
+             if \"%~1\"==\"-o\" (\r\n\
+               set \"OUT=%~2\"\r\n\
+               shift /1\r\n\
+             )\r\n\
+             shift /1\r\n\
+             goto loop\r\n\
+             :done\r\n\
+             >&2 echo 50,00%%\r\n\
+             if not \"%OUT%\"==\"\" copy /y \"%TPL%\" \"%OUT%\" >nul\r\n\
+             >&2 echo Upscayled Successfully!\r\n",
+        )
+        .unwrap();
+
+        let out_dir = dir.join("out");
+        let paths = RuntimePaths {
+            bin_path: mock_bin,
+            models_dir: dir.clone(),
+            is_installed: false,
+        };
+        let job = DoubleJobConfig {
+            image_path: src_img.clone(),
+            output_dir: out_dir.clone(),
+            model: "upscayl-lite-4x".to_string(),
+            scale: 4,
+            gpu_id: String::new(),
+            format: crate::args::SaveFormat::Png,
+            custom_width: None,
+            tile_size: 0,
+            compression: 0,
+            tta_mode: false,
+            copy_metadata: true,
+        };
+
+        let runner = UpscaylRunner::new();
+        let rx = runner.start_double(&paths, job.clone()).unwrap();
+        let events: Vec<UpscaleEvent> = rx.iter().collect();
+        assert!(events.contains(&UpscaleEvent::Phase("pass1".to_string())));
+        assert!(events.contains(&UpscaleEvent::Phase("pass2".to_string())));
+        let done_path = match events.last() {
+            Some(UpscaleEvent::Done(p)) => p.clone(),
+            other => panic!("Expected Done event, got {other:?}"),
+        };
+        let parsed =
+            img_parts::png::Png::from_bytes(img_parts::Bytes::from(fs::read(&done_path).unwrap()))
+                .unwrap();
+        assert_eq!(parsed.exif().as_deref(), Some(test_minimal_exif_bytes().as_ref()));
+        assert!(!runner.is_running());
+
+        // Verify cancellation during Pass 1 skips Pass 2 and emits Cancelled
+        let slow_bin = dir.join("slow_double.cmd");
+        fs::write(&slow_bin, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+        let slow_paths = RuntimePaths {
+            bin_path: slow_bin,
+            models_dir: dir.clone(),
+            is_installed: false,
+        };
+        let cancel_rx = runner.start_double(&slow_paths, job).unwrap();
+        let first = cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, UpscaleEvent::Started);
+        for _ in 0..50 {
+            if runner
+                .state
+                .active_child
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        runner.stop();
+        let rest: Vec<UpscaleEvent> = cancel_rx.iter().collect();
+        assert!(!rest.contains(&UpscaleEvent::Phase("pass2".to_string())));
+        assert_eq!(rest.last(), Some(&UpscaleEvent::Cancelled));
+        assert!(!runner.is_running());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_start_batch_completes_with_batch_events_and_sidecar_safe_metadata() {
+        use img_parts::ImageEXIF;
+
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_runner_batch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_parent = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_parent).unwrap();
+
+        fs::write(in_dir.join("a.jpg"), encode_tiny_jpeg_with_exif()).unwrap();
+        fs::write(in_dir.join("a.xmp"), b"<xmp/>").unwrap();
+        fs::write(in_dir.join("b.jpg"), encode_tiny_jpeg_with_exif()).unwrap();
+        fs::write(dir.join("template.png"), encode_tiny_png()).unwrap();
+
+        let mock_batch = dir.join("mock_batch.cmd");
+        fs::write(
+            &mock_batch,
+            "@echo off\r\n\
+             set \"TPL=%~dp0template.png\"\r\n\
+             set \"OUT=\"\r\n\
+             :loop\r\n\
+             if \"%~1\"==\"\" goto done\r\n\
+             if \"%~1\"==\"-o\" (\r\n\
+               set \"OUT=%~2\"\r\n\
+               shift /1\r\n\
+             )\r\n\
+             shift /1\r\n\
+             goto loop\r\n\
+             :done\r\n\
+             copy /y \"%TPL%\" \"%OUT%\\a.png\" >nul\r\n\
+             >&2 echo Upscayled Successfully!\r\n\
+             copy /y \"%TPL%\" \"%OUT%\\b.png\" >nul\r\n\
+             >&2 echo Upscayled Successfully!\r\n",
+        )
+        .unwrap();
+
+        let runner = UpscaylRunner::new();
+        let paths = RuntimePaths {
+            bin_path: mock_batch,
+            models_dir: dir.clone(),
+            is_installed: false,
+        };
+        let rx = runner
+            .start_batch(
+                &paths,
+                BatchJobConfig {
+                    batch_folder_path: in_dir,
+                    output_dir: out_parent,
+                    model: "upscayl-lite-4x".to_string(),
+                    scale: 4,
+                    gpu_id: String::new(),
+                    format: crate::args::SaveFormat::Png,
+                    custom_width: None,
+                    tile_size: 0,
+                    compression: 0,
+                    tta_mode: false,
+                    copy_metadata: true,
+                },
+            )
+            .unwrap();
+        let events: Vec<UpscaleEvent> = rx.iter().collect();
+        let batch_done_count = events
+            .iter()
+            .filter(|e| matches!(e, UpscaleEvent::BatchFileDone))
+            .count();
+        assert_eq!(batch_done_count, 2);
+        assert!(!events.iter().any(|e| matches!(e, UpscaleEvent::MetadataWarning(_))));
+        let out_dir = match events.last() {
+            Some(UpscaleEvent::Done(p)) => p.clone(),
+            other => panic!("Expected Done(out_dir), got {other:?}"),
+        };
+        let parsed_a =
+            img_parts::png::Png::from_bytes(img_parts::Bytes::from(fs::read(out_dir.join("a.png")).unwrap()))
+                .unwrap();
+        assert_eq!(parsed_a.exif().as_deref(), Some(test_minimal_exif_bytes().as_ref()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
