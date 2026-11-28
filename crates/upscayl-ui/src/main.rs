@@ -9,26 +9,22 @@ mod theme;
 mod views;
 
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, MouseButton,
-    ObjectFit, PathPromptOptions, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    actions, div, img, prelude::*, px, size,
+    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, Render,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 use upscayl_core::ThemeMode;
 
 use assets::EmbeddedAssets;
 use clipboard::{apply_clipboard_item_to_state, apply_dropped_paths_to_state};
-use components::{
-    BadgeTone, ButtonVariant, register_text_input_keybindings, studio_badge, studio_button,
-    toast_banner,
-};
-use notifications::open_folder;
-use state::{SidebarTab, ToastKind, UpscaylState};
-use theme::{StudioTheme, ThemeColors, apply_window_dark_mode};
+use components::{register_text_input_keybindings, toast_banner};
+use state::{SidebarTab, UpscaylState};
+use theme::{StudioTheme, apply_window_dark_mode};
 use views::header::render_header;
 use views::model_picker::ModelPickerModal;
 use views::settings_view::SettingsView;
 use views::sidebar::render_workflow_sidebar;
+use views::workspace::WorkspaceView;
 
 actions!(upscayl_workspace, [PasteImage, CloseModal]);
 
@@ -70,6 +66,7 @@ struct AppShell {
     state: Entity<UpscaylState>,
     settings_view: Entity<SettingsView>,
     model_picker: Entity<ModelPickerModal>,
+    workspace_view: Entity<WorkspaceView>,
     focus_handle: FocusHandle,
     focus_tracker: WorkspaceFocusTracker,
     smoke_test: bool,
@@ -83,9 +80,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), cx));
         let model_picker = cx.new(|_| ModelPickerModal::new(state.clone()));
-        let focus_handle = cx.focus_handle();
+        let workspace_view = cx.new(|cx| WorkspaceView::new(state.clone(), focus_handle.clone(), cx));
 
         let (is_dark, initial_settings_visible, initial_modal_open) = {
             let s = state.read(cx);
@@ -127,6 +125,7 @@ impl AppShell {
             state,
             settings_view,
             model_picker,
+            workspace_view,
             focus_handle,
             focus_tracker: WorkspaceFocusTracker {
                 prev_settings_visible: initial_settings_visible,
@@ -172,412 +171,6 @@ impl AppShell {
             apply_dropped_paths_to_state(s, paths.paths());
             cx.notify();
         });
-    }
-
-    /// Placeholder studio workspace pane ready to be swapped with Task 6's `WorkspaceView` & `CompareCanvas`.
-    fn render_workspace_placeholder(
-        &self,
-        colors: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let s = self.state.read(cx);
-        let batch_mode = s.settings.batch_mode;
-        let selected_image = s.selected_image.clone();
-        let selected_image_dims = s.selected_image_dims;
-        let predicted_dims = s.predicted_output_dims();
-        let selected_batch_dir = s.selected_batch_dir.clone();
-        let last_output_path = s.last_output_path.clone();
-        let progress = s.progress.clone();
-
-        let select_title = if batch_mode {
-            s.t("APP.RIGHT_PANE_INFO.SELECT_FOLDER")
-        } else {
-            s.t("APP.RIGHT_PANE_INFO.SELECT_IMAGE")
-        };
-        let select_desc = if batch_mode {
-            s.t("APP.RIGHT_PANE_INFO.SELECT_FOLDER_DESCRIPTION")
-        } else {
-            s.t("APP.RIGHT_PANE_INFO.SELECT_IMAGES_DESCRIPTION")
-        };
-        let paste_hint = s.t("APP.RIGHT_PANE_INFO.PASTE_IMAGE_DESCRIPTION");
-        let open_folder_label = s.t("APP.PROGRESS.BATCH.OPEN_UPSCAYLED_FOLDER_TITLE");
-        let batch_selected_label = s.t("APP.PROGRESS.BATCH.SELECTED_FOLDER_TITLE");
-        let stop_label = s.t("APP.PROGRESS_BAR.STOP_BUTTON_TITLE");
-        let processing_title = if batch_mode {
-            s.t("APP.PROGRESS_BAR.BATCH_UPSCAYL_IN_PROGRESS_TITLE")
-        } else {
-            s.t("APP.PROGRESS_BAR.IN_PROGRESS_TITLE")
-        };
-
-        let state_browse = self.state.clone();
-        let state_stop = self.state.clone();
-        let state_open_err = self.state.clone();
-        let view_focus = self.focus_handle.clone();
-
-        let mut workspace = div()
-            .id("workspace-placeholder-pane")
-            .relative()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .p_6()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                window.focus(&view_focus, cx);
-            });
-
-        if batch_mode {
-            if let Some(dir) = selected_batch_dir {
-                let open_dir = last_output_path.clone().unwrap_or_else(|| dir.clone());
-                let open_state = state_open_err.clone();
-                workspace = workspace.child(
-                    div()
-                        .w(px(520.0))
-                        .max_w_full()
-                        .p_6()
-                        .rounded_xl()
-                        .bg(colors.surface_bg)
-                        .border_1()
-                        .border_color(colors.border)
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(studio_badge("Batch Mode", BadgeTone::Accent, colors))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child(batch_selected_label),
-                        )
-                        .child(
-                            div()
-                                .p_2p5()
-                                .rounded_md()
-                                .bg(colors.input_bg)
-                                .border_1()
-                                .border_color(colors.border)
-                                .text_xs()
-                                .text_color(colors.text_secondary)
-                                .child(dir.display().to_string()),
-                        )
-                        .when_some(last_output_path, |card, out| {
-                            card.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(studio_badge(
-                                        format!("Done: {}", out.display()),
-                                        BadgeTone::Success,
-                                        colors,
-                                    ))
-                                    .child(studio_button(
-                                        "workspace-open-batch-folder",
-                                        open_folder_label,
-                                        ButtonVariant::Primary,
-                                        false,
-                                        colors,
-                                        move |_, cx| {
-                                            if let Err(err) = open_folder(&open_dir) {
-                                                open_state.update(cx, |s, cx| {
-                                                    s.push_toast(
-                                                        ToastKind::Error,
-                                                        "Open Folder",
-                                                        format!("{err:#}"),
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }
-                                        },
-                                    )),
-                            )
-                        }),
-                );
-            } else {
-                workspace = workspace.child(self.render_dropzone_card(
-                    select_title,
-                    select_desc,
-                    None,
-                    true,
-                    colors,
-                    state_browse,
-                ));
-            }
-        } else if let Some(img_path) = selected_image {
-            let preview_summary = match (selected_image_dims, predicted_dims) {
-                (Some(in_d), Some(out_d)) => {
-                    Some(UpscaylState::format_resolution_preview(in_d, out_d))
-                }
-                _ => None,
-            };
-            let output_reveal = last_output_path.clone();
-            let open_state = state_open_err;
-
-            workspace = workspace.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(studio_badge(
-                                        img_path
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("Image")
-                                            .to_string(),
-                                        BadgeTone::Neutral,
-                                        colors,
-                                    ))
-                                    .when_some(preview_summary, |row, text| {
-                                        row.child(studio_badge(text, BadgeTone::Accent, colors))
-                                    }),
-                            )
-                            .when_some(output_reveal, |row, out_path| {
-                                row.child(studio_button(
-                                    "workspace-open-output",
-                                    open_folder_label,
-                                    ButtonVariant::Secondary,
-                                    false,
-                                    colors,
-                                    move |_, cx| {
-                                        if let Err(err) = open_folder(&out_path) {
-                                            open_state.update(cx, |s, cx| {
-                                                s.push_toast(
-                                                    ToastKind::Error,
-                                                    "Open Folder",
-                                                    format!("{err:#}"),
-                                                );
-                                                cx.notify();
-                                            });
-                                        }
-                                    },
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .rounded_xl()
-                            .bg(colors.surface_bg)
-                            .border_1()
-                            .border_color(colors.border)
-                            .p_4()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(last_output_path.unwrap_or(img_path))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded_lg(),
-                            ),
-                    ),
-            );
-        } else {
-            workspace = workspace.child(self.render_dropzone_card(
-                select_title,
-                select_desc,
-                Some(paste_hint),
-                false,
-                colors,
-                state_browse,
-            ));
-        }
-
-        if progress.active {
-            let pass_label = if progress.is_double {
-                format!("Pass {}/2", progress.pass.max(1))
-            } else if batch_mode {
-                format!("{} completed", progress.batch_completed)
-            } else {
-                progress.phase.clone()
-            };
-            workspace = workspace.child(
-                div()
-                    .id("workspace-progress-overlay")
-                    .absolute()
-                    .inset_0()
-                    .bg(colors.overlay_backdrop)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_6()
-                    .child(
-                        div()
-                            .w(px(400.0))
-                            .max_w_full()
-                            .p_5()
-                            .rounded_xl()
-                            .bg(colors.modal_bg)
-                            .border_1()
-                            .border_color(colors.border_strong)
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors.text_primary)
-                                            .child(processing_title),
-                                    )
-                                    .child(studio_badge(
-                                        format!("{:.0}%", progress.percent),
-                                        BadgeTone::Accent,
-                                        colors,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(colors.surface_active)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(gpui::relative(
-                                                (progress.percent / 100.0).clamp(0.02, 1.0),
-                                            ))
-                                            .bg(colors.accent_highlight)
-                                            .rounded_full(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.text_secondary)
-                                            .child(pass_label),
-                                    )
-                                    .child(studio_button(
-                                        "workspace-stop-btn",
-                                        stop_label,
-                                        ButtonVariant::Danger,
-                                        false,
-                                        colors,
-                                        move |_, cx| {
-                                            state_stop.update(cx, |s, cx| {
-                                                s.stop_upscale();
-                                                cx.notify();
-                                            });
-                                        },
-                                    )),
-                            ),
-                    ),
-            );
-        }
-
-        workspace.into_any_element()
-    }
-
-    fn render_dropzone_card(
-        &self,
-        title: &'static str,
-        description: &'static str,
-        paste_hint: Option<&'static str>,
-        choose_dir: bool,
-        colors: &ThemeColors,
-        state: Entity<UpscaylState>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let hover_bg = colors.surface_hover;
-        let accent_border = colors.accent_highlight;
-        div()
-            .id("workspace-dropzone-card")
-            .w(px(460.0))
-            .max_w_full()
-            .p_8()
-            .rounded_xl()
-            .bg(colors.surface_bg)
-            .border_2()
-            .border_color(colors.border_strong)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).border_color(accent_border))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .on_click(move |_, _, cx| {
-                let rx = cx.prompt_for_paths(PathPromptOptions {
-                    files: !choose_dir,
-                    directories: choose_dir,
-                    multiple: false,
-                    prompt: Some(title.into()),
-                });
-                let state_ref = state.clone();
-                cx.spawn(async move |cx| {
-                    if let Ok(Ok(Some(mut paths))) = rx.await {
-                        if let Some(chosen) = paths.pop() {
-                            let _ = state_ref.update(cx, |s, cx| {
-                                if choose_dir {
-                                    s.set_selected_batch_dir(chosen);
-                                } else if let Err(err) = s.load_image_from_path(chosen) {
-                                    let err_title =
-                                        s.t("ERRORS.INVALID_IMAGE_ERROR.TITLE").to_string();
-                                    s.push_toast(
-                                        ToastKind::Error,
-                                        err_title,
-                                        format!("{err:#}"),
-                                    );
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }
-                })
-                .detach();
-            })
-            .child(
-                img("icons/icon-128.png")
-                    .size(px(48.0))
-                    .rounded_xl(),
-            )
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(colors.text_primary)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.text_secondary)
-                    .child(description),
-            )
-            .when_some(paste_hint, |card, hint| {
-                card.child(studio_badge(hint, BadgeTone::Accent, colors))
-            })
     }
 }
 
@@ -650,7 +243,7 @@ impl Render for AppShell {
                                 }),
                         )
                     })
-                    .child(self.render_workspace_placeholder(&colors, cx)),
+                    .child(self.workspace_view.clone()),
             )
             .when(model_picker_open, |root| {
                 root.child(self.model_picker.clone())
