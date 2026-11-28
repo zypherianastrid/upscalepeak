@@ -233,7 +233,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn normalize_windows_path_for_compare(path: &Path) -> String {
+pub(crate) fn normalize_windows_path_for_compare(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
     let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
@@ -406,13 +406,18 @@ pub fn remove_installed_files(install_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Spawns a hidden `cmd.exe` job that waits briefly, deletes `uninstall_exe`, and removes empty `install_dir`.
-pub fn schedule_self_delete(uninstall_exe: &Path, install_dir: &Path) -> Result<()> {
+/// Builds the `cmd.exe /C` retry script that waits, deletes `uninstall_exe`, and removes empty `install_dir`.
+pub(crate) fn build_self_delete_script(uninstall_exe: &Path, install_dir: &Path) -> String {
     let exe_str = uninstall_exe.to_string_lossy();
     let dir_str = install_dir.to_string_lossy();
-    let script = format!(
-        "ping -n 2 127.0.0.1 >nul & del /f /q \"{exe_str}\" >nul 2>&1 & rmdir \"{dir_str}\" >nul 2>&1"
-    );
+    format!(
+        "for /l %i in (1,1,5) do @(if exist \"{exe_str}\" (ping -n 2 127.0.0.1 >nul & del /f /q \"{exe_str}\" >nul 2>&1) & if exist \"{dir_str}\" rmdir \"{dir_str}\" >nul 2>&1)"
+    )
+}
+
+/// Spawns a hidden `cmd.exe` job that retries briefly, deletes `uninstall_exe`, and removes empty `install_dir`.
+pub fn schedule_self_delete(uninstall_exe: &Path, install_dir: &Path) -> Result<()> {
+    let script = build_self_delete_script(uninstall_exe, install_dir);
 
     Command::new("cmd.exe")
         .current_dir(std::env::temp_dir())
@@ -515,5 +520,34 @@ mod tests {
             1005,
             self_pid,
         ));
+    }
+
+    #[test]
+    fn test_build_self_delete_script_uses_retry_loop_and_cleans_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_self_delete_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("uninstall.exe");
+        fs::write(&exe, b"stub").unwrap();
+
+        let script = build_self_delete_script(&exe, &dir);
+        assert!(
+            script.contains("for /l %i in (1,1,5)"),
+            "Expected 5-attempt cmd /C retry loop in script: {script}"
+        );
+
+        schedule_self_delete(&exe, &dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if !dir.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!exe.exists(), "uninstall.exe still present after self-delete");
+        assert!(!dir.exists(), "install dir still present after self-delete");
     }
 }

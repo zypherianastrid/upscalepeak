@@ -15,9 +15,10 @@ use payload::{
     pack_directory_to_setup_exe,
 };
 use win_integration::{
-    create_shortcut, default_install_dir, desktop_shortcut_path, read_install_location_from_registry,
-    remove_installed_files, remove_shortcuts, remove_uninstall_registry, schedule_self_delete,
-    start_menu_shortcut_path, terminate_running_upscayl, write_uninstall_registry,
+    create_shortcut, default_install_dir, desktop_shortcut_path, normalize_windows_path_for_compare,
+    read_install_location_from_registry, remove_installed_files, remove_shortcuts,
+    remove_uninstall_registry, schedule_self_delete, start_menu_shortcut_path,
+    terminate_running_upscayl, write_uninstall_registry,
 };
 
 /// Configuration for executing an installation pass.
@@ -104,10 +105,9 @@ pub fn perform_uninstall(
     remove_uninstall_registry(reg_subkey)?;
 
     let current_exe = std::env::current_exe().ok();
-    let is_inside_install_dir = current_exe.as_ref().is_some_and(|exe| {
-        exe.parent()
-            .is_some_and(|parent| parent.eq_ignore_ascii_case(install_dir) || parent == install_dir)
-    });
+    let is_inside_install_dir = current_exe
+        .as_ref()
+        .is_some_and(|exe| is_exe_inside_install_dir(exe, install_dir));
 
     if let Some(exe) = current_exe.filter(|_| is_inside_install_dir) {
         if schedule_delete_now {
@@ -120,15 +120,25 @@ pub fn perform_uninstall(
     Ok(None)
 }
 
-trait PathEqIgnoreCase {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
-}
-
-impl PathEqIgnoreCase for Path {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
-        self.to_string_lossy()
-            .eq_ignore_ascii_case(&other.to_string_lossy())
+pub(crate) fn is_exe_inside_install_dir(exe: &Path, install_dir: &Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    let parent_norm = normalize_windows_path_for_compare(parent);
+    let dir_norm = normalize_windows_path_for_compare(install_dir);
+    if !parent_norm.is_empty() && parent_norm == dir_norm {
+        return true;
     }
+
+    if let (Ok(canon_parent), Ok(canon_dir)) =
+        (std::fs::canonicalize(parent), std::fs::canonicalize(install_dir))
+    {
+        let cp = normalize_windows_path_for_compare(&canon_parent);
+        let cd = normalize_windows_path_for_compare(&canon_dir);
+        return !cp.is_empty() && cp == cd;
+    }
+
+    false
 }
 
 pub(crate) fn resolve_uninstall_dir_with(
@@ -239,5 +249,21 @@ mod tests {
             PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Upscayl"),
         );
         assert_eq!(resolved, PathBuf::from(r"E:\Custom\Upscayl"));
+    }
+
+    #[test]
+    fn test_is_exe_inside_install_dir_normalizes_trailing_slash_and_unc() {
+        assert!(is_exe_inside_install_dir(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Programs\Upscayl\uninstall.exe"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl\"),
+        ));
+        assert!(is_exe_inside_install_dir(
+            Path::new(r"c:/users/alice/apps/upscayl/uninstall.exe"),
+            Path::new(r"C:\Users\Alice\Apps\Upscayl"),
+        ));
+        assert!(!is_exe_inside_install_dir(
+            Path::new(r"C:\Users\Alice\Downloads\Upscayl-Setup.exe"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl"),
+        ));
     }
 }

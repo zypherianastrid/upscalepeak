@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -23,9 +25,79 @@ use windows::core::BOOL;
 use crate::cli::InstallerCli;
 use crate::payload::ExtractProgress;
 use crate::win_integration::{
-    default_install_dir, launch_installed_app, schedule_self_delete,
+    default_install_dir, launch_installed_app, normalize_windows_path_for_compare,
+    schedule_self_delete,
 };
 use crate::{InstallConfig, perform_install, perform_uninstall};
+
+pub(crate) const INSTALLER_WINDOW_RESIZABLE: bool = false;
+
+pub(crate) fn check_install_dir_requires_elevation(install_dir: &Path) -> Option<String> {
+    let dir_norm = normalize_windows_path_for_compare(install_dir);
+    if dir_norm.is_empty() {
+        return None;
+    }
+
+    let mut protected_roots: Vec<PathBuf> = [
+        std::env::var_os("ProgramFiles"),
+        std::env::var_os("ProgramFiles(x86)"),
+        std::env::var_os("ProgramW6432"),
+        std::env::var_os("SystemRoot"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .collect();
+    protected_roots.extend([
+        PathBuf::from(r"C:\Program Files"),
+        PathBuf::from(r"C:\Program Files (x86)"),
+        PathBuf::from(r"C:\Windows"),
+    ]);
+
+    for root in protected_roots {
+        let root_norm = normalize_windows_path_for_compare(&root);
+        if !root_norm.is_empty()
+            && (dir_norm == root_norm || dir_norm.starts_with(&format!(r"{root_norm}\")))
+        {
+            return Some(
+                "This folder typically requires Administrator privileges. Per-user AppData installation is recommended."
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut probe_dir = Some(install_dir);
+    while let Some(candidate) = probe_dir {
+        if candidate.is_dir() {
+            let probe_path = candidate.join(format!(
+                ".upscayl_perm_probe_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&probe_path) {
+                Ok(file) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&probe_path);
+                    return None;
+                }
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    return Some(
+                        "Write permission denied here; installation may require Administrator privileges."
+                            .to_string(),
+                    );
+                }
+                Err(_) => return None,
+            }
+        }
+        probe_dir = candidate.parent();
+    }
+
+    None
+}
 
 const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
     (
@@ -106,6 +178,8 @@ struct StudioColors {
     text_muted: Rgba,
     success: Rgba,
     success_bg: Rgba,
+    warning: Rgba,
+    warning_bg: Rgba,
     danger: Rgba,
     danger_bg: Rgba,
 }
@@ -133,6 +207,8 @@ impl StudioColors {
             text_muted: rgb(0x64748B),
             success: rgb(0x22C55E),
             success_bg: rgba(0x22C55E24),
+            warning: rgb(0xF59E0B),
+            warning_bg: rgba(0xF59E0B24),
             danger: rgb(0xEF4444),
             danger_bg: rgba(0xEF444424),
         }
@@ -1305,58 +1381,79 @@ impl Render for InstallerWizard {
         let colors = StudioColors::dark();
 
         let body: AnyElement = match self.stage {
-            WizardStage::ConfigureInstall => div()
-                .flex_1()
-                .p_6()
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(colors.text_secondary)
-                                .child("Install Upscayl AI Image Upscaler with bundled Vulkan NCNN runtime and 7 neural upscaling models."),
-                        )
-                        .child(
-                            div()
-                                .p_4()
-                                .rounded_lg()
-                                .bg(colors.sidebar_bg)
-                                .border_1()
-                                .border_color(colors.border)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_secondary)
-                                        .child("Destination Folder"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(self.path_input.clone())
-                                        .child(action_button(
-                                            "btn-browse",
-                                            "Browse...",
-                                            BtnStyle::Secondary,
-                                            false,
-                                            &colors,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.browse_install_dir(window, cx);
-                                            }),
-                                        )),
-                                ),
-                        )
+            WizardStage::ConfigureInstall => {
+                let current_dir_text = self.path_input.read(cx).text().trim().to_string();
+                let elevation_warning = (!current_dir_text.is_empty())
+                    .then(|| check_install_dir_requires_elevation(Path::new(&current_dir_text)))
+                    .flatten();
+
+                div()
+                    .flex_1()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(colors.text_secondary)
+                                    .child("Install Upscayl AI Image Upscaler with bundled Vulkan NCNN runtime and 7 neural upscaling models."),
+                            )
+                            .child(
+                                div()
+                                    .p_3p5()
+                                    .rounded_lg()
+                                    .bg(colors.sidebar_bg)
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(colors.text_secondary)
+                                            .child("Destination Folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(self.path_input.clone())
+                                            .child(action_button(
+                                                "btn-browse",
+                                                "Browse...",
+                                                BtnStyle::Secondary,
+                                                false,
+                                                &colors,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.browse_install_dir(window, cx);
+                                                }),
+                                            )),
+                                    )
+                                    .when_some(elevation_warning, |card, warn_msg| {
+                                        card.child(
+                                            div()
+                                                .id("install-dir-elevation-warning")
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded_md()
+                                                .bg(colors.warning_bg)
+                                                .border_1()
+                                                .border_color(colors.warning)
+                                                .text_xs()
+                                                .text_color(colors.warning)
+                                                .child(warn_msg),
+                                        )
+                                    }),
+                            )
                         .child(
                             div()
                                 .p_4()
@@ -1423,7 +1520,8 @@ impl Render for InstallerWizard {
                             }),
                         )),
                 )
-                .into_any_element(),
+                .into_any_element()
+            }
 
             WizardStage::Installing | WizardStage::Uninstalling => {
                 let pct = (self.progress_ratio * 100.0).round() as u32;
@@ -1850,6 +1948,7 @@ pub fn run_gui(cli: InstallerCli) {
             WindowOptions {
                 window_bounds: Some(bounds),
                 window_min_size: Some(size(px(640.0), px(440.0))),
+                is_resizable: INSTALLER_WINDOW_RESIZABLE,
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.into()),
                     appears_transparent: false,
@@ -1882,5 +1981,24 @@ mod tests {
         assert_eq!(state.take_if_ready(), Some(PathBuf::from(r"C:\Temp\Upscayl")));
         // Second call (e.g., Close button + on_window_closed) must NOT schedule twice
         assert_eq!(state.take_if_ready(), None);
+    }
+
+    #[test]
+    fn test_installer_window_non_resizable_and_elevation_warning_probe() {
+        assert!(!INSTALLER_WINDOW_RESIZABLE);
+
+        assert!(check_install_dir_requires_elevation(Path::new(
+            r"C:\Program Files\Upscayl"
+        ))
+        .is_some());
+        assert!(check_install_dir_requires_elevation(Path::new(
+            r"C:\Program Files (x86)\Upscayl"
+        ))
+        .is_some());
+
+        let writable_dir = std::env::temp_dir()
+            .join(format!("upscayl_inst_probe_{}", std::process::id()))
+            .join("Upscayl");
+        assert_eq!(check_install_dir_requires_elevation(&writable_dir), None);
     }
 }
