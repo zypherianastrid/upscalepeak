@@ -37,7 +37,7 @@ pub fn perform_install(
 ) -> Result<()> {
     let current_exe = std::env::current_exe().context("failed to resolve installer exe path")?;
 
-    terminate_running_upscayl();
+    terminate_running_upscayl(&cfg.install_dir);
 
     let stats = extract_payload_from_exe(&current_exe, &cfg.install_dir, progress_tx)?;
     let uninstaller_dest = cfg.install_dir.join("uninstall.exe");
@@ -98,7 +98,7 @@ pub fn perform_uninstall(
     reg_subkey: &str,
     schedule_delete_now: bool,
 ) -> Result<Option<PathBuf>> {
-    terminate_running_upscayl();
+    terminate_running_upscayl(install_dir);
     remove_installed_files(install_dir)?;
     remove_shortcuts();
     remove_uninstall_registry(reg_subkey)?;
@@ -131,11 +131,16 @@ impl PathEqIgnoreCase for Path {
     }
 }
 
-fn resolve_uninstall_dir(cli: &InstallerCli) -> PathBuf {
+pub(crate) fn resolve_uninstall_dir_with(
+    cli: &InstallerCli,
+    current_exe: Option<&Path>,
+    reg_location: Option<PathBuf>,
+    fallback_dir: PathBuf,
+) -> PathBuf {
     if let Some(dir) = &cli.install_dir {
         return dir.clone();
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         if exe
             .file_stem()
             .and_then(|s| s.to_str())
@@ -146,7 +151,16 @@ fn resolve_uninstall_dir(cli: &InstallerCli) -> PathBuf {
             }
         }
     }
-    read_install_location_from_registry(&cli.reg_subkey).unwrap_or_else(default_install_dir)
+    reg_location.unwrap_or(fallback_dir)
+}
+
+pub(crate) fn resolve_uninstall_dir(cli: &InstallerCli) -> PathBuf {
+    resolve_uninstall_dir_with(
+        cli,
+        std::env::current_exe().ok().as_deref(),
+        read_install_location_from_registry(&cli.reg_subkey),
+        default_install_dir(),
+    )
 }
 
 fn run_cli_mode(cli: &InstallerCli) -> Result<()> {
@@ -190,4 +204,40 @@ fn main() {
     }
 
     ui::run_gui(cli);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli::parse_cli_from;
+
+    #[test]
+    fn test_resolve_uninstall_dir_uses_registry_when_invoked_from_setup_exe() {
+        let args = vec!["Setup.exe".to_string(), "/UNINSTALL".to_string()];
+        let setup_exe = Path::new(r"C:\Users\Alice\Downloads\Upscayl-2.15.0-Setup-x64.exe");
+        let cli = parse_cli_from(&args, Some(setup_exe), None);
+
+        let resolved = resolve_uninstall_dir_with(
+            &cli,
+            Some(setup_exe),
+            Some(PathBuf::from(r"D:\Apps\Upscayl")),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Upscayl"),
+        );
+        assert_eq!(resolved, PathBuf::from(r"D:\Apps\Upscayl"));
+    }
+
+    #[test]
+    fn test_resolve_uninstall_dir_uses_parent_when_invoked_as_uninstall_exe() {
+        let args = vec!["uninstall.exe".to_string()];
+        let uninst_exe = Path::new(r"E:\Custom\Upscayl\uninstall.exe");
+        let cli = parse_cli_from(&args, Some(uninst_exe), None);
+
+        let resolved = resolve_uninstall_dir_with(
+            &cli,
+            Some(uninst_exe),
+            Some(PathBuf::from(r"D:\Apps\Upscayl")),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Upscayl"),
+        );
+        assert_eq!(resolved, PathBuf::from(r"E:\Custom\Upscayl"));
+    }
 }

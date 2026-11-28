@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use gpui::{
@@ -22,8 +23,7 @@ use windows::core::BOOL;
 use crate::cli::InstallerCli;
 use crate::payload::ExtractProgress;
 use crate::win_integration::{
-    default_install_dir, launch_installed_app, read_install_location_from_registry,
-    schedule_self_delete,
+    default_install_dir, launch_installed_app, schedule_self_delete,
 };
 use crate::{InstallConfig, perform_install, perform_uninstall};
 
@@ -1020,25 +1020,22 @@ struct InstallerWizard {
     files_done: usize,
     status_text: String,
     installed_dir: Option<PathBuf>,
-    uninstall_dir_for_self_delete: Option<PathBuf>,
+    pending_self_delete: Arc<Mutex<PendingSelfDeleteState>>,
     error_message: Option<String>,
     smoke_quit_scheduled: bool,
 }
 
 impl InstallerWizard {
-    fn new(cli: InstallerCli, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        cli: InstallerCli,
+        pending_self_delete: Arc<Mutex<PendingSelfDeleteState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         apply_window_dark_mode(window);
 
         let initial_dir = if cli.uninstall {
-            cli.install_dir
-                .clone()
-                .or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(Path::to_path_buf))
-                })
-                .or_else(|| read_install_location_from_registry(&cli.reg_subkey))
-                .unwrap_or_else(default_install_dir)
+            crate::resolve_uninstall_dir(&cli)
         } else {
             cli.install_dir.clone().unwrap_or_else(default_install_dir)
         };
@@ -1061,7 +1058,7 @@ impl InstallerWizard {
             files_done: 0,
             status_text: String::from("Ready"),
             installed_dir: None,
-            uninstall_dir_for_self_delete: None,
+            pending_self_delete,
             error_message: None,
             smoke_quit_scheduled: false,
         }
@@ -1204,7 +1201,11 @@ impl InstallerWizard {
                         }
                         WorkerEvent::UninstallDone(pending_dir) => {
                             view.progress_ratio = 1.0;
-                            view.uninstall_dir_for_self_delete = pending_dir;
+                            if let Some(dir) = pending_dir {
+                                if let Ok(mut guard) = view.pending_self_delete.lock() {
+                                    guard.arm(dir);
+                                }
+                            }
                             view.status_text = String::from("Upscayl has been uninstalled.");
                             view.stage = WizardStage::UninstallComplete;
                         }
@@ -1224,11 +1225,7 @@ impl InstallerWizard {
     }
 
     fn finish_and_quit(&self, cx: &mut App) {
-        if let Some(dir) = &self.uninstall_dir_for_self_delete {
-            if let Ok(current_exe) = std::env::current_exe() {
-                let _ = schedule_self_delete(&current_exe, dir);
-            }
-        }
+        flush_pending_self_delete(&self.pending_self_delete);
         cx.quit();
     }
 
@@ -1787,6 +1784,38 @@ impl Render for InstallerWizard {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PendingSelfDeleteState {
+    pending_dir: Option<PathBuf>,
+    scheduled: bool,
+}
+
+impl PendingSelfDeleteState {
+    pub(crate) fn arm(&mut self, install_dir: PathBuf) {
+        if !self.scheduled {
+            self.pending_dir = Some(install_dir);
+        }
+    }
+
+    pub(crate) fn take_if_ready(&mut self) -> Option<PathBuf> {
+        if self.scheduled {
+            return None;
+        }
+        let dir = self.pending_dir.take()?;
+        self.scheduled = true;
+        Some(dir)
+    }
+}
+
+fn flush_pending_self_delete(state: &Arc<Mutex<PendingSelfDeleteState>>) {
+    let maybe_dir = state.lock().ok().and_then(|mut guard| guard.take_if_ready());
+    if let Some(dir) = maybe_dir {
+        if let Ok(current_exe) = std::env::current_exe() {
+            let _ = schedule_self_delete(&current_exe, &dir);
+        }
+    }
+}
+
 /// Launches the 640x440 GPUI installer/uninstaller wizard.
 pub fn run_gui(cli: InstallerCli) {
     let title = if cli.uninstall {
@@ -1804,8 +1833,11 @@ pub fn run_gui(cli: InstallerCli) {
         cx.set_app_identity("org.upscayl.Installer", "Upscayl Setup");
         register_text_input_keybindings(cx);
 
-        cx.on_window_closed(|cx, _| {
+        let pending_self_delete = Arc::new(Mutex::new(PendingSelfDeleteState::default()));
+        let pending_on_close = Arc::clone(&pending_self_delete);
+        cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
+                flush_pending_self_delete(&pending_on_close);
                 cx.quit();
             }
         })
@@ -1813,6 +1845,7 @@ pub fn run_gui(cli: InstallerCli) {
 
         let bounds = WindowBounds::centered(None, size(px(640.0), px(440.0)), cx);
         let cli_for_view = cli.clone();
+        let pending_for_view = Arc::clone(&pending_self_delete);
         if let Err(err) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
@@ -1824,7 +1857,9 @@ pub fn run_gui(cli: InstallerCli) {
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| InstallerWizard::new(cli_for_view, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| InstallerWizard::new(cli_for_view, pending_for_view, window, cx))
+            },
         ) {
             eprintln!("Failed to open installer GPUI window: {err:#}");
             std::process::exit(1);
@@ -1832,4 +1867,20 @@ pub fn run_gui(cli: InstallerCli) {
 
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pending_self_delete_schedules_once_after_uninstall_complete() {
+        let mut state = PendingSelfDeleteState::default();
+        assert_eq!(state.take_if_ready(), None);
+
+        state.arm(PathBuf::from(r"C:\Temp\Upscayl"));
+        assert_eq!(state.take_if_ready(), Some(PathBuf::from(r"C:\Temp\Upscayl")));
+        // Second call (e.g., Close button + on_window_closed) must NOT schedule twice
+        assert_eq!(state.take_if_ready(), None);
+    }
 }

@@ -6,16 +6,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IPersistFile,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT,
     SHGetKnownFolderPath, ShellLink,
 };
-use windows::core::{GUID, Interface, PCWSTR};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
@@ -214,13 +221,161 @@ pub fn read_install_location_from_registry(reg_subkey: &str) -> Option<PathBuf> 
     }
 }
 
-/// Terminates running `upscayl.exe` and `upscayl-bin.exe` processes before install/uninstall.
-pub fn terminate_running_upscayl() {
-    for image_name in ["upscayl.exe", "upscayl-bin.exe"] {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", image_name])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn normalize_windows_path_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+
+    let (prefix, rest) = if let Some(after_unc) = stripped.strip_prefix(r"\\") {
+        let mut parts = after_unc.splitn(3, '\\');
+        match (parts.next(), parts.next()) {
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => (
+                format!(r"\\{}\{}", server.to_ascii_lowercase(), share.to_ascii_lowercase()),
+                parts.next().unwrap_or(""),
+            ),
+            _ => (String::from(r"\\"), after_unc),
+        }
+    } else if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+        let drive = &stripped[..2];
+        let tail = stripped[2..].trim_start_matches('\\');
+        (drive.to_ascii_lowercase(), tail)
+    } else {
+        (String::new(), stripped.as_str())
+    };
+
+    let mut stack: Vec<String> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+        } else {
+            stack.push(seg.to_ascii_lowercase());
+        }
+    }
+
+    if prefix.is_empty() {
+        stack.join(r"\")
+    } else if stack.is_empty() {
+        prefix
+    } else {
+        format!(r"{prefix}\{}", stack.join(r"\"))
+    }
+}
+
+fn is_target_app_image(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case("upscayl.exe")
+        || file_name.eq_ignore_ascii_case("upscayl-bin.exe")
+}
+
+/// Pure predicate checking whether a running process should be terminated for `install_dir`.
+pub(crate) fn should_terminate_process(
+    proc_exe: &Path,
+    install_dir: &Path,
+    proc_pid: u32,
+    self_pid: u32,
+) -> bool {
+    if proc_pid == 0 || proc_pid == self_pid {
+        return false;
+    }
+
+    let Some(file_name) = proc_exe.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !is_target_app_image(file_name) {
+        return false;
+    }
+
+    let proc_norm = normalize_windows_path_for_compare(proc_exe);
+    let dir_norm = normalize_windows_path_for_compare(install_dir);
+    if !dir_norm.is_empty() && proc_norm.starts_with(&format!(r"{dir_norm}\")) {
+        return true;
+    }
+
+    if let Ok(canon_dir) = fs::canonicalize(install_dir) {
+        let canon_norm = normalize_windows_path_for_compare(&canon_dir);
+        if !canon_norm.is_empty() && proc_norm.starts_with(&format!(r"{canon_norm}\")) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn wide_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Terminates running `upscayl.exe` and `upscayl-bin.exe` processes located inside `install_dir`.
+pub fn terminate_running_upscayl(install_dir: &Path) {
+    let self_pid = std::process::id();
+    let Ok(snapshot_handle) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
+    let snapshot = OwnedHandle(snapshot_handle);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_err() {
+        return;
+    }
+
+    loop {
+        let pid = entry.th32ProcessID;
+        let exe_name = wide_z_to_string(&entry.szExeFile);
+
+        if pid != 0 && pid != self_pid && is_target_app_image(&exe_name) {
+            if let Ok(proc_handle) = unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid)
+            } {
+                let proc_guard = OwnedHandle(proc_handle);
+                let mut path_buf = vec![0u16; 4096];
+                let mut len = path_buf.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(
+                        proc_guard.0,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(path_buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                };
+                if ok.is_ok() && len > 0 {
+                    let proc_path = PathBuf::from(String::from_utf16_lossy(&path_buf[..len as usize]));
+                    if should_terminate_process(&proc_path, install_dir, pid, self_pid) {
+                        unsafe {
+                            let _ = TerminateProcess(proc_guard.0, 1);
+                            let _ = WaitForSingleObject(proc_guard.0, 2000);
+                        }
+                    }
+                }
+            }
+        }
+
+        if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
+            break;
+        }
     }
 }
 
@@ -310,5 +465,55 @@ mod tests {
         let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey(r"Software\UpscaylUnitTest");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_should_terminate_process_scoped_to_install_dir() {
+        let install_dir = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl\");
+        let self_pid = 4242;
+
+        // Matches target executables inside install_dir (case-insensitive, nested bin/)
+        assert!(should_terminate_process(
+            Path::new(r"c:\users\alice\appdata\local\programs\upscayl\upscayl.exe"),
+            install_dir,
+            1001,
+            self_pid,
+        ));
+        assert!(should_terminate_process(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Programs\Upscayl\bin\upscayl-bin.exe"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl"),
+            1002,
+            self_pid,
+        ));
+
+        // Rejects self PID
+        assert!(!should_terminate_process(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl\upscayl.exe"),
+            install_dir,
+            self_pid,
+            self_pid,
+        ));
+
+        // Rejects sibling directory prefix collision & unrelated directories
+        assert!(!should_terminate_process(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl-Portable\upscayl.exe"),
+            install_dir,
+            1003,
+            self_pid,
+        ));
+        assert!(!should_terminate_process(
+            Path::new(r"D:\Dev\upscayl-main\target\debug\upscayl.exe"),
+            install_dir,
+            1004,
+            self_pid,
+        ));
+
+        // Rejects unrelated executable names even inside install_dir
+        assert!(!should_terminate_process(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Upscayl\uninstall.exe"),
+            install_dir,
+            1005,
+            self_pid,
+        ));
     }
 }
