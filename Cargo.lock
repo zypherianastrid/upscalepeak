@@ -4728,12 +4728,15 @@ name = "upscayl-ui"
 version = "2.15.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "flume 0.11.1",
  "gpui",
  "gpui_platform",
  "image",
+ "raw-window-handle",
  "serde",
  "serde_json",
+ "unicode-segmentation",
  "upscayl-core",
  "windows 0.61.3",
 ]
