@@ -129,17 +129,27 @@ impl RunnerState {
     }
 }
 
-struct RunningGuard<'a>(&'a RunnerState);
+struct RunningGuard<'a>(Option<&'a RunnerState>);
 
-impl Drop for RunningGuard<'_> {
-    fn drop(&mut self) {
-        self.0.finish_job();
+impl<'a> RunningGuard<'a> {
+    fn new(state: &'a RunnerState) -> Self {
+        Self(Some(state))
+    }
+
+    fn finish_and_send(&mut self, tx: &flume::Sender<UpscaleEvent>, event: UpscaleEvent) {
+        if let Some(state) = self.0.take() {
+            state.finish_job();
+        }
+        let _ = tx.send(event);
     }
 }
 
-fn finish_and_send(state: &RunnerState, tx: &flume::Sender<UpscaleEvent>, event: UpscaleEvent) {
-    state.finish_job();
-    let _ = tx.send(event);
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.finish_job();
+        }
+    }
 }
 
 /// Manages background execution and cancellation of `upscayl-bin.exe` jobs.
@@ -211,7 +221,7 @@ impl UpscaylRunner {
         let models_dir = paths.models_dir.clone();
 
         thread::spawn(move || {
-            let _guard = RunningGuard(&state);
+            let mut guard = RunningGuard::new(&state);
             let _ = tx.send(UpscaleEvent::Started);
 
             if !job.overwrite && out_file.exists() {
@@ -219,13 +229,12 @@ impl UpscaylRunner {
                     "Output file already exists, skipping: {}",
                     out_file.display()
                 )));
-                finish_and_send(&state, &tx, UpscaleEvent::Done(out_file));
+                guard.finish_and_send(&tx, UpscaleEvent::Done(out_file));
                 return;
             }
 
             if let Err(err) = fs::create_dir_all(&job.output_dir) {
-                finish_and_send(
-                    &state,
+                guard.finish_and_send(
                     &tx,
                     UpscaleEvent::Error(format!(
                         "Failed to create output directory {}: {err}",
@@ -245,13 +254,13 @@ impl UpscaylRunner {
                             )));
                         }
                     }
-                    finish_and_send(&state, &tx, UpscaleEvent::Done(out_file));
+                    guard.finish_and_send(&tx, UpscaleEvent::Done(out_file));
                 }
                 ChildOutcome::Cancelled => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
+                    guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Failed(msg) => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
+                    guard.finish_and_send(&tx, UpscaleEvent::Error(msg));
                 }
             }
         });
@@ -287,12 +296,11 @@ impl UpscaylRunner {
         let models_dir = paths.models_dir.clone();
 
         thread::spawn(move || {
-            let _guard = RunningGuard(&state);
+            let mut guard = RunningGuard::new(&state);
             let _ = tx.send(UpscaleEvent::Started);
 
             if let Err(err) = fs::create_dir_all(&job.output_dir) {
-                finish_and_send(
-                    &state,
+                guard.finish_and_send(
                     &tx,
                     UpscaleEvent::Error(format!(
                         "Failed to create output directory {}: {err}",
@@ -307,17 +315,17 @@ impl UpscaylRunner {
             match run_child_process(&state, &bin_path, &pass1_args, &tx, 0.0, 0.5, false) {
                 ChildOutcome::Success => {}
                 ChildOutcome::Cancelled => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
+                    guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
                     return;
                 }
                 ChildOutcome::Failed(msg) => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
+                    guard.finish_and_send(&tx, UpscaleEvent::Error(msg));
                     return;
                 }
             }
 
             if state.cancelled.load(Ordering::SeqCst) {
-                finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
+                guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
                 return;
             }
 
@@ -332,13 +340,13 @@ impl UpscaylRunner {
                             )));
                         }
                     }
-                    finish_and_send(&state, &tx, UpscaleEvent::Done(out_file));
+                    guard.finish_and_send(&tx, UpscaleEvent::Done(out_file));
                 }
                 ChildOutcome::Cancelled => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
+                    guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Failed(msg) => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
+                    guard.finish_and_send(&tx, UpscaleEvent::Error(msg));
                 }
             }
         });
@@ -373,12 +381,11 @@ impl UpscaylRunner {
         let models_dir = paths.models_dir.clone();
 
         thread::spawn(move || {
-            let _guard = RunningGuard(&state);
+            let mut guard = RunningGuard::new(&state);
             let _ = tx.send(UpscaleEvent::Started);
 
             if let Err(err) = fs::create_dir_all(&out_dir) {
-                finish_and_send(
-                    &state,
+                guard.finish_and_send(
                     &tx,
                     UpscaleEvent::Error(format!(
                         "Failed to create batch output directory {}: {err}",
@@ -394,13 +401,13 @@ impl UpscaylRunner {
                     if job.copy_metadata {
                         copy_batch_metadata(&job.batch_folder_path, &out_dir, &tx);
                     }
-                    finish_and_send(&state, &tx, UpscaleEvent::Done(out_dir));
+                    guard.finish_and_send(&tx, UpscaleEvent::Done(out_dir));
                 }
                 ChildOutcome::Cancelled => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
+                    guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Failed(msg) => {
-                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
+                    guard.finish_and_send(&tx, UpscaleEvent::Error(msg));
                 }
             }
         });
@@ -697,7 +704,7 @@ mod tests {
 
         // Spawn a real long-lived Windows process (`cmd /c ping -n 30 127.0.0.1`) and kill it via stop().
         let handle = thread::spawn(move || {
-            let _guard = RunningGuard(&state);
+            let mut guard = RunningGuard::new(&state);
             let _ = tx.send(UpscaleEvent::Started);
             let args = vec![
                 "/C".to_string(),
@@ -717,13 +724,13 @@ mod tests {
             );
             match outcome {
                 ChildOutcome::Cancelled => {
-                    let _ = tx.send(UpscaleEvent::Cancelled);
+                    guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Success => {
-                    let _ = tx.send(UpscaleEvent::Done(PathBuf::from("unexpected")));
+                    guard.finish_and_send(&tx, UpscaleEvent::Done(PathBuf::from("unexpected")));
                 }
                 ChildOutcome::Failed(e) => {
-                    let _ = tx.send(UpscaleEvent::Error(e));
+                    guard.finish_and_send(&tx, UpscaleEvent::Error(e));
                 }
             }
         });
@@ -760,7 +767,7 @@ mod tests {
             let state = Arc::clone(&runner.state);
 
             let handle = thread::spawn(move || {
-                let _guard = RunningGuard(&state);
+                let mut guard = RunningGuard::new(&state);
                 let _ = tx.send(UpscaleEvent::Started);
                 let args = vec![
                     "/C".to_string(),
@@ -778,8 +785,16 @@ mod tests {
                     1.0,
                     false,
                 );
-                if matches!(outcome, ChildOutcome::Cancelled) {
-                    let _ = tx.send(UpscaleEvent::Cancelled);
+                match outcome {
+                    ChildOutcome::Cancelled => {
+                        guard.finish_and_send(&tx, UpscaleEvent::Cancelled);
+                    }
+                    ChildOutcome::Success => {
+                        guard.finish_and_send(&tx, UpscaleEvent::Done(PathBuf::from("unexpected")));
+                    }
+                    ChildOutcome::Failed(e) => {
+                        guard.finish_and_send(&tx, UpscaleEvent::Error(e));
+                    }
                 }
             });
 
@@ -860,5 +875,51 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disarmed_running_guard_drop_does_not_clobber_restarted_job() {
+        let runner = UpscaylRunner::new();
+        runner.begin_job().unwrap();
+        let (tx, rx) = flume::unbounded();
+
+        let mut guard = RunningGuard::new(&runner.state);
+        guard.finish_and_send(&tx, UpscaleEvent::Done(PathBuf::from("job1.png")));
+        assert_eq!(rx.recv().unwrap(), UpscaleEvent::Done(PathBuf::from("job1.png")));
+        assert!(!runner.is_running());
+
+        // Start a second job BEFORE the first job's RunningGuard is dropped.
+        runner.begin_job().unwrap();
+        let child = build_command(
+            Path::new("cmd.exe"),
+            &[
+                "/C".to_string(),
+                "ping".to_string(),
+                "-n".to_string(),
+                "30".to_string(),
+                "127.0.0.1".to_string(),
+            ],
+        )
+        .spawn()
+        .unwrap();
+        *runner.state.active_child.lock().unwrap() = Some(child);
+
+        // Dropping the disarmed guard from job 1 must NOT reset running or active_child of job 2.
+        drop(guard);
+        assert!(
+            runner.is_running(),
+            "dropping disarmed guard clobbered restarted job's running flag"
+        );
+        assert!(
+            runner.state.active_child.lock().unwrap().is_some(),
+            "dropping disarmed guard clobbered restarted job's active_child"
+        );
+
+        // Clean up job 2 child and state
+        runner.stop();
+        if let Some(mut c) = runner.state.active_child.lock().unwrap().take() {
+            let _ = c.wait();
+        }
+        runner.state.finish_job();
     }
 }
