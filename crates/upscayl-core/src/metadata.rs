@@ -14,7 +14,11 @@ const JPEG_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const PNG_ITXT_CHUNK: [u8; 4] = *b"iTXt";
 const PNG_XMP_PREFIX: &[u8] = b"XML:com.adobe.xmp\0\0\0\0\0";
 const WEBP_XMP_CHUNK: [u8; 4] = *b"XMP ";
+const WEBP_EXIF_CHUNK: [u8; 4] = *b"EXIF";
+const WEBP_ICCP_CHUNK: [u8; 4] = *b"ICCP";
 const WEBP_VP8X_CHUNK: [u8; 4] = *b"VP8X";
+const WEBP_VP8X_ICCP_FLAG: u8 = 0b0010_0000;
+const WEBP_VP8X_EXIF_FLAG: u8 = 0b0000_1000;
 const WEBP_VP8X_XMP_FLAG: u8 = 0b0000_0100;
 
 #[derive(Debug, Default)]
@@ -89,40 +93,58 @@ fn set_png_xmp(png: &mut Png, xmp: Option<Bytes>) {
     }
 }
 
+fn sync_webp_vp8x_flags(webp: &mut WebP) {
+    let mut needed_flags = 0u8;
+    if webp.has_chunk(WEBP_ICCP_CHUNK) {
+        needed_flags |= WEBP_VP8X_ICCP_FLAG;
+    }
+    if webp.has_chunk(WEBP_EXIF_CHUNK) {
+        needed_flags |= WEBP_VP8X_EXIF_FLAG;
+    }
+    if webp.has_chunk(WEBP_XMP_CHUNK) {
+        needed_flags |= WEBP_VP8X_XMP_FLAG;
+    }
+    if needed_flags == 0 {
+        return;
+    }
+
+    if !webp.has_chunk(WEBP_VP8X_CHUNK) {
+        if let Some((w, h)) = webp.dimensions() {
+            let mut vp8x_data = [0u8; 10];
+            let w_minus_1 = w.saturating_sub(1).to_le_bytes();
+            let h_minus_1 = h.saturating_sub(1).to_le_bytes();
+            vp8x_data[4..7].copy_from_slice(&w_minus_1[..3]);
+            vp8x_data[7..10].copy_from_slice(&h_minus_1[..3]);
+            let vp8x = RiffChunk::new(
+                WEBP_VP8X_CHUNK,
+                RiffContent::Data(Bytes::copy_from_slice(&vp8x_data)),
+            );
+            webp.chunks_mut().insert(0, vp8x);
+        }
+    }
+
+    if let Some(vp8x) = webp
+        .chunks_mut()
+        .iter_mut()
+        .find(|c| c.id() == WEBP_VP8X_CHUNK)
+    {
+        if let Some(data) = vp8x.content().data() {
+            if data.len() >= 10 {
+                let mut updated = data.to_vec();
+                updated[0] |= needed_flags;
+                *vp8x = RiffChunk::new(WEBP_VP8X_CHUNK, RiffContent::Data(Bytes::from(updated)));
+            }
+        }
+    }
+}
+
 fn set_webp_xmp(webp: &mut WebP, xmp: Option<Bytes>) {
     webp.remove_chunks_by_id(WEBP_XMP_CHUNK);
     if let Some(xmp) = xmp {
-        // Ensure a VP8X header exists with the XMP flag bit set when adding XMP.
-        if !webp.has_chunk(WEBP_VP8X_CHUNK) {
-            if let Some((w, h)) = webp.dimensions() {
-                let mut vp8x_data = [0u8; 10];
-                let w_minus_1 = w.saturating_sub(1).to_le_bytes();
-                let h_minus_1 = h.saturating_sub(1).to_le_bytes();
-                vp8x_data[4..7].copy_from_slice(&w_minus_1[..3]);
-                vp8x_data[7..10].copy_from_slice(&h_minus_1[..3]);
-                let vp8x = RiffChunk::new(
-                    WEBP_VP8X_CHUNK,
-                    RiffContent::Data(Bytes::copy_from_slice(&vp8x_data)),
-                );
-                webp.chunks_mut().insert(0, vp8x);
-            }
-        }
-        if let Some(vp8x) = webp
-            .chunks_mut()
-            .iter_mut()
-            .find(|c| c.id() == WEBP_VP8X_CHUNK)
-        {
-            if let Some(data) = vp8x.content().data() {
-                if data.len() >= 10 {
-                    let mut updated = data.to_vec();
-                    updated[0] |= WEBP_VP8X_XMP_FLAG;
-                    *vp8x = RiffChunk::new(WEBP_VP8X_CHUNK, RiffContent::Data(Bytes::from(updated)));
-                }
-            }
-        }
         webp.chunks_mut()
             .push(RiffChunk::new(WEBP_XMP_CHUNK, RiffContent::Data(xmp)));
     }
+    sync_webp_vp8x_flags(webp);
 }
 
 fn apply_jpeg_exif_safe(jpeg: &mut Jpeg, exif: Option<Bytes>) {
@@ -228,6 +250,7 @@ pub fn copy_image_metadata(src: &Path, dst: &Path) -> Result<()> {
             if let Some(xmp) = meta.xmp {
                 set_webp_xmp(webp, Some(xmp));
             }
+            sync_webp_vp8x_flags(webp);
         }
     }
 
@@ -371,6 +394,56 @@ mod tests {
         fs::write(&plain_png, &png_orig).unwrap();
         copy_image_metadata(&plain_jpg, &plain_png).unwrap();
         assert_eq!(fs::read(&plain_png).unwrap(), png_orig);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_copy_metadata_onto_existing_vp8x_webp_sets_exif_and_icc_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_meta_vp8x_flags_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_jpg = dir.join("src_exif_icc.jpg");
+        let dst_webp = dir.join("dst_vp8x.webp");
+
+        let mut jpg = Jpeg::from_bytes(Bytes::from(encode_tiny_image(ImageFormat::Jpeg))).unwrap();
+        jpg.set_exif(Some(minimal_exif_bytes()));
+        jpg.set_icc_profile(Some(minimal_icc_bytes()));
+        let mut jpg_bytes = Vec::new();
+        jpg.encoder().write_to(&mut jpg_bytes).unwrap();
+        fs::write(&src_jpg, &jpg_bytes).unwrap();
+
+        // Build a destination WebP that already has a VP8X chunk (e.g. alpha bit 0x10 set, EXIF/ICC 0).
+        let mut webp = WebP::from_bytes(Bytes::from(encode_tiny_image(ImageFormat::WebP))).unwrap();
+        let mut vp8x_data = [0u8; 10];
+        vp8x_data[0] = 0b0001_0000; // Alpha bit only
+        vp8x_data[4..7].copy_from_slice(&3u32.to_le_bytes()[..3]);
+        vp8x_data[7..10].copy_from_slice(&3u32.to_le_bytes()[..3]);
+        webp.chunks_mut().insert(
+            0,
+            RiffChunk::new(WEBP_VP8X_CHUNK, RiffContent::Data(Bytes::copy_from_slice(&vp8x_data))),
+        );
+        let mut webp_bytes = Vec::new();
+        webp.encoder().write_to(&mut webp_bytes).unwrap();
+        fs::write(&dst_webp, &webp_bytes).unwrap();
+
+        copy_image_metadata(&src_jpg, &dst_webp).unwrap();
+        let parsed = WebP::from_bytes(Bytes::from(fs::read(&dst_webp).unwrap())).unwrap();
+        assert_eq!(parsed.exif().as_deref(), Some(minimal_exif_bytes().as_ref()));
+        assert_eq!(
+            parsed.icc_profile().as_deref(),
+            Some(minimal_icc_bytes().as_ref())
+        );
+
+        let vp8x = parsed.chunk_by_id(WEBP_VP8X_CHUNK).expect("VP8X chunk missing");
+        let flags = vp8x.content().data().unwrap()[0];
+        assert_ne!(flags & 0x08, 0, "VP8X EXIF flag bit (0x08) must be set, got {flags:#04x}");
+        assert_ne!(flags & 0x20, 0, "VP8X ICCP flag bit (0x20) must be set, got {flags:#04x}");
+        assert_ne!(flags & 0x10, 0, "Existing VP8X Alpha flag bit (0x10) must be preserved, got {flags:#04x}");
 
         let _ = fs::remove_dir_all(&dir);
     }

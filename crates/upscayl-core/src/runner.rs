@@ -120,15 +120,26 @@ struct RunnerState {
     active_child: Mutex<Option<Child>>,
 }
 
+impl RunnerState {
+    fn finish_job(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_child.lock() {
+            *guard = None;
+        }
+    }
+}
+
 struct RunningGuard<'a>(&'a RunnerState);
 
 impl Drop for RunningGuard<'_> {
     fn drop(&mut self) {
-        self.0.running.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.0.active_child.lock() {
-            *guard = None;
-        }
+        self.0.finish_job();
     }
+}
+
+fn finish_and_send(state: &RunnerState, tx: &flume::Sender<UpscaleEvent>, event: UpscaleEvent) {
+    state.finish_job();
+    let _ = tx.send(event);
 }
 
 /// Manages background execution and cancellation of `upscayl-bin.exe` jobs.
@@ -208,15 +219,19 @@ impl UpscaylRunner {
                     "Output file already exists, skipping: {}",
                     out_file.display()
                 )));
-                let _ = tx.send(UpscaleEvent::Done(out_file));
+                finish_and_send(&state, &tx, UpscaleEvent::Done(out_file));
                 return;
             }
 
             if let Err(err) = fs::create_dir_all(&job.output_dir) {
-                let _ = tx.send(UpscaleEvent::Error(format!(
-                    "Failed to create output directory {}: {err}",
-                    job.output_dir.display()
-                )));
+                finish_and_send(
+                    &state,
+                    &tx,
+                    UpscaleEvent::Error(format!(
+                        "Failed to create output directory {}: {err}",
+                        job.output_dir.display()
+                    )),
+                );
                 return;
             }
 
@@ -230,13 +245,13 @@ impl UpscaylRunner {
                             )));
                         }
                     }
-                    let _ = tx.send(UpscaleEvent::Done(out_file));
+                    finish_and_send(&state, &tx, UpscaleEvent::Done(out_file));
                 }
                 ChildOutcome::Cancelled => {
-                    let _ = tx.send(UpscaleEvent::Cancelled);
+                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Failed(msg) => {
-                    let _ = tx.send(UpscaleEvent::Error(msg));
+                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
                 }
             }
         });
@@ -276,10 +291,14 @@ impl UpscaylRunner {
             let _ = tx.send(UpscaleEvent::Started);
 
             if let Err(err) = fs::create_dir_all(&job.output_dir) {
-                let _ = tx.send(UpscaleEvent::Error(format!(
-                    "Failed to create output directory {}: {err}",
-                    job.output_dir.display()
-                )));
+                finish_and_send(
+                    &state,
+                    &tx,
+                    UpscaleEvent::Error(format!(
+                        "Failed to create output directory {}: {err}",
+                        job.output_dir.display()
+                    )),
+                );
                 return;
             }
 
@@ -288,17 +307,17 @@ impl UpscaylRunner {
             match run_child_process(&state, &bin_path, &pass1_args, &tx, 0.0, 0.5, false) {
                 ChildOutcome::Success => {}
                 ChildOutcome::Cancelled => {
-                    let _ = tx.send(UpscaleEvent::Cancelled);
+                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
                     return;
                 }
                 ChildOutcome::Failed(msg) => {
-                    let _ = tx.send(UpscaleEvent::Error(msg));
+                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
                     return;
                 }
             }
 
             if state.cancelled.load(Ordering::SeqCst) {
-                let _ = tx.send(UpscaleEvent::Cancelled);
+                finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
                 return;
             }
 
@@ -313,13 +332,13 @@ impl UpscaylRunner {
                             )));
                         }
                     }
-                    let _ = tx.send(UpscaleEvent::Done(out_file));
+                    finish_and_send(&state, &tx, UpscaleEvent::Done(out_file));
                 }
                 ChildOutcome::Cancelled => {
-                    let _ = tx.send(UpscaleEvent::Cancelled);
+                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Failed(msg) => {
-                    let _ = tx.send(UpscaleEvent::Error(msg));
+                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
                 }
             }
         });
@@ -358,10 +377,14 @@ impl UpscaylRunner {
             let _ = tx.send(UpscaleEvent::Started);
 
             if let Err(err) = fs::create_dir_all(&out_dir) {
-                let _ = tx.send(UpscaleEvent::Error(format!(
-                    "Failed to create batch output directory {}: {err}",
-                    out_dir.display()
-                )));
+                finish_and_send(
+                    &state,
+                    &tx,
+                    UpscaleEvent::Error(format!(
+                        "Failed to create batch output directory {}: {err}",
+                        out_dir.display()
+                    )),
+                );
                 return;
             }
 
@@ -371,13 +394,13 @@ impl UpscaylRunner {
                     if job.copy_metadata {
                         copy_batch_metadata(&job.batch_folder_path, &out_dir, &tx);
                     }
-                    let _ = tx.send(UpscaleEvent::Done(out_dir));
+                    finish_and_send(&state, &tx, UpscaleEvent::Done(out_dir));
                 }
                 ChildOutcome::Cancelled => {
-                    let _ = tx.send(UpscaleEvent::Cancelled);
+                    finish_and_send(&state, &tx, UpscaleEvent::Cancelled);
                 }
                 ChildOutcome::Failed(msg) => {
-                    let _ = tx.send(UpscaleEvent::Error(msg));
+                    finish_and_send(&state, &tx, UpscaleEvent::Error(msg));
                 }
             }
         });
@@ -500,15 +523,16 @@ fn run_child_process(
         let _ = handle.join();
     }
 
-    let status = {
+    let child_opt = {
         let mut guard = match state.active_child.lock() {
             Ok(g) => g,
             Err(_) => return ChildOutcome::Failed("Runner state lock poisoned".to_string()),
         };
-        match guard.take() {
-            Some(mut c) => c.wait(),
-            None => return ChildOutcome::Cancelled,
-        }
+        guard.take()
+    };
+    let status = match child_opt {
+        Some(mut c) => c.wait(),
+        None => return ChildOutcome::Cancelled,
     };
 
     if state.cancelled.load(Ordering::SeqCst) {
@@ -780,5 +804,61 @@ mod tests {
         let terminal = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(terminal, UpscaleEvent::Cancelled);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_is_running_cleared_before_done_event_and_immediate_restart_succeeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscayl_runner_restart_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_img = dir.join("input.png");
+        fs::write(&src_img, b"dummy").unwrap();
+        let existing_out = dir.join("input_upscayl_4x_upscayl-lite-4x.png");
+        fs::write(&existing_out, b"already_here").unwrap();
+
+        let paths = RuntimePaths {
+            bin_path: dir.join("nonexistent-bin.exe"),
+            models_dir: dir.clone(),
+            is_installed: false,
+        };
+        let job = SingleJobConfig {
+            image_path: src_img,
+            output_dir: dir.clone(),
+            model: "upscayl-lite-4x".to_string(),
+            scale: 4,
+            gpu_id: String::new(),
+            format: crate::args::SaveFormat::Png,
+            custom_width: None,
+            tile_size: 0,
+            compression: 0,
+            tta_mode: false,
+            overwrite: false,
+            copy_metadata: false,
+        };
+
+        let runner = UpscaylRunner::new();
+        for iter in 0..50 {
+            let rx = runner
+                .start_single(&paths, job.clone())
+                .unwrap_or_else(|e| panic!("iter {iter}: failed to start job: {e}"));
+            let mut saw_done = false;
+            for ev in rx {
+                if matches!(ev, UpscaleEvent::Done(_)) {
+                    saw_done = true;
+                    assert!(
+                        !runner.is_running(),
+                        "iter {iter}: is_running() must be false as soon as Done is received"
+                    );
+                    break;
+                }
+            }
+            assert!(saw_done, "iter {iter}: missing Done event");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
