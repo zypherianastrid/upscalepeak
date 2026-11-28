@@ -501,7 +501,10 @@ pub fn studio_button(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
-            .on_click(move |_, window, cx| on_click(window, cx));
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            });
     }
 
     el.into_any_element()

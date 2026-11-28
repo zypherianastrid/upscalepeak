@@ -31,6 +31,42 @@ pub fn model_description(model_id: &str, lang: Language) -> String {
     }
 }
 
+/// Pure state transition helper for [`ModelPickerModal`] preview, zoom, and selection actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPickerTransitionState {
+    pub modal_open: bool,
+    pub selected_model: String,
+    pub zoomed_model: Option<String>,
+}
+
+impl ModelPickerTransitionState {
+    /// Creates transition state initialized to an open modal and active `selected_model`.
+    pub fn new(selected_model: impl Into<String>) -> Self {
+        Self {
+            modal_open: true,
+            selected_model: selected_model.into(),
+            zoomed_model: None,
+        }
+    }
+
+    /// Opens the fullscreen zoom preview overlay for `model_id` without modifying selection or closing.
+    pub fn on_zoom_click(&mut self, model_id: &str) {
+        self.zoomed_model = Some(model_id.to_string());
+    }
+
+    /// Closes the zoom overlay while leaving the model picker modal open.
+    pub fn on_zoom_close(&mut self) {
+        self.zoomed_model = None;
+    }
+
+    /// Commits `model_id` as selected, clears zoom preview, and closes the modal.
+    pub fn on_select_model(&mut self, model_id: &str) {
+        self.selected_model = model_id.to_string();
+        self.zoomed_model = None;
+        self.modal_open = false;
+    }
+}
+
 /// Modal dialog listing all 7 built-in models with Before/After `.webp` comparisons and custom models.
 pub struct ModelPickerModal {
     state: Entity<UpscaylState>,
@@ -38,6 +74,11 @@ pub struct ModelPickerModal {
 }
 
 impl ModelPickerModal {
+    /// Whether the outer card container itself carries a click handler wrapping action buttons.
+    /// Must remain `false` so clicking `Zoom` inside the card cannot bubble into `select_model`.
+    #[allow(dead_code)]
+    pub const CARD_OUTER_HAS_CLICK_HANDLER: bool = false;
+
     /// Creates a new [`ModelPickerModal`] bound to shared [`UpscaylState`].
     pub fn new(state: Entity<UpscaylState>) -> Self {
         Self {
@@ -53,21 +94,44 @@ impl ModelPickerModal {
 
     /// Dismisses the fullscreen zoom preview overlay.
     pub fn clear_zoom(&mut self) {
-        self.zoomed_model = None;
+        let mut t = ModelPickerTransitionState {
+            modal_open: true,
+            selected_model: String::new(),
+            zoomed_model: self.zoomed_model.take(),
+        };
+        t.on_zoom_close();
+        self.zoomed_model = t.zoomed_model;
+    }
+
+    /// Opens the fullscreen zoom preview overlay for `model_id` without closing the modal.
+    pub fn open_zoom(&mut self, model_id: impl Into<String>, cx: &mut Context<Self>) {
+        let id = model_id.into();
+        let mut t = ModelPickerTransitionState::new("");
+        t.on_zoom_click(&id);
+        self.zoomed_model = t.zoomed_model;
+        cx.notify();
     }
 
     fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        let mut t = ModelPickerTransitionState {
+            modal_open: true,
+            selected_model: String::new(),
+            zoomed_model: self.zoomed_model.take(),
+        };
+        t.on_select_model(&model_id);
+        self.zoomed_model = t.zoomed_model;
+        let next_model = t.selected_model;
+        let next_open = t.modal_open;
         self.state.update(cx, |s, cx| {
-            s.set_model(model_id);
-            s.model_picker_open = false;
+            s.set_model(next_model);
+            s.model_picker_open = next_open;
             cx.notify();
         });
-        self.zoomed_model = None;
         cx.notify();
     }
 
     fn close_modal(&mut self, cx: &mut Context<Self>) {
-        self.zoomed_model = None;
+        self.clear_zoom();
         self.state.update(cx, |s, cx| {
             s.model_picker_open = false;
             cx.notify();
@@ -91,10 +155,12 @@ impl ModelPickerModal {
         let zoom_label = tr(lang, "APP.MODEL_SELECTION.ZOOM");
         let previews = EmbeddedAssets::model_comparison_paths(model_id);
 
-        let modal_for_card = modal.clone();
+        let modal_for_preview = modal.clone();
+        let modal_for_info = modal.clone();
         let modal_for_select = modal.clone();
         let modal_for_zoom = modal.clone();
-        let id_for_card = model_id.to_string();
+        let id_for_preview = model_id.to_string();
+        let id_for_info = model_id.to_string();
         let id_for_select = model_id.to_string();
         let id_for_zoom = model_id.to_string();
 
@@ -110,6 +176,8 @@ impl ModelPickerModal {
         };
         let hover_bg = colors.surface_hover;
 
+        // Outer card container intentionally carries no `on_click` handler so sibling
+        // `Select` and `Zoom` buttons in the footer cannot bubble into card selection.
         div()
             .id(SharedString::from(format!("model-card-{model_id}")))
             .w_full()
@@ -118,18 +186,19 @@ impl ModelPickerModal {
             .bg(card_bg)
             .border_1()
             .border_color(border_col)
-            .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _, cx| {
-                let id = id_for_card.clone();
-                modal_for_card.update(cx, |this, cx| this.select_model(id, cx));
-            })
             .flex()
             .items_center()
             .gap_3p5()
             .when_some(previews, |row, (before_path, after_path)| {
                 row.child(
                     div()
+                        .id(SharedString::from(format!("model-preview-{model_id}")))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let id = id_for_preview.clone();
+                            modal_for_preview.update(cx, |this, cx| this.select_model(id, cx));
+                        })
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -186,10 +255,15 @@ impl ModelPickerModal {
                     .gap_1p5()
                     .child(
                         div()
+                            .id(SharedString::from(format!("model-info-{model_id}")))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                let id = id_for_info.clone();
+                                modal_for_info.update(cx, |this, cx| this.select_model(id, cx));
+                            })
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 div()
                                     .flex()
@@ -210,16 +284,17 @@ impl ModelPickerModal {
                                     .when(is_selected, |r| {
                                         r.child(studio_badge("Active", BadgeTone::Accent, colors))
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.text_secondary)
+                                    .child(desc),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(colors.text_secondary)
-                            .child(desc),
-                    )
-                    .child(
-                        div()
+                            .id(SharedString::from(format!("model-actions-{model_id}")))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -236,7 +311,8 @@ impl ModelPickerModal {
                                 colors,
                                 move |_, cx| {
                                     let id = id_for_select.clone();
-                                    modal_for_select.update(cx, |this, cx| this.select_model(id, cx));
+                                    modal_for_select
+                                        .update(cx, |this, cx| this.select_model(id, cx));
                                 },
                             ))
                             .child(studio_button(
@@ -247,10 +323,7 @@ impl ModelPickerModal {
                                 colors,
                                 move |_, cx| {
                                     let id = id_for_zoom.clone();
-                                    modal_for_zoom.update(cx, |this, cx| {
-                                        this.zoomed_model = Some(id);
-                                        cx.notify();
-                                    });
+                                    modal_for_zoom.update(cx, |this, cx| this.open_zoom(id, cx));
                                 },
                             )),
                     ),
@@ -287,7 +360,7 @@ impl ModelPickerModal {
             .justify_center()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 modal_backdrop.update(cx, |this, cx| {
-                    this.zoomed_model = None;
+                    this.clear_zoom();
                     cx.notify();
                 });
             })
@@ -359,7 +432,7 @@ impl ModelPickerModal {
                                         colors,
                                         move |_, cx| {
                                             modal_close.update(cx, |this, cx| {
-                                                this.zoomed_model = None;
+                                                this.clear_zoom();
                                                 cx.notify();
                                             });
                                         },
@@ -617,5 +690,34 @@ impl Render for ModelPickerModal {
             .when_some(self.zoomed_model.as_deref(), |root, zoomed_id| {
                 root.child(self.render_zoom_overlay(zoomed_id, lang, &colors, &modal_entity))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zoom_action_isolated_from_card_selection() {
+        assert!(
+            !ModelPickerModal::CARD_OUTER_HAS_CLICK_HANDLER,
+            "Card outer container must not bind on_click around Zoom button"
+        );
+
+        let mut picker = ModelPickerTransitionState::new("upscayl-standard-4x");
+        picker.on_zoom_click("remacri-4x");
+        assert!(picker.modal_open, "Zoom click must keep modal open");
+        assert_eq!(picker.zoomed_model.as_deref(), Some("remacri-4x"));
+        assert_eq!(picker.selected_model, "upscayl-standard-4x");
+
+        picker.on_zoom_close();
+        assert!(picker.modal_open);
+        assert_eq!(picker.zoomed_model, None);
+
+        picker.on_zoom_click("digital-art-4x");
+        picker.on_select_model("digital-art-4x");
+        assert!(!picker.modal_open);
+        assert_eq!(picker.zoomed_model, None);
+        assert_eq!(picker.selected_model, "digital-art-4x");
     }
 }

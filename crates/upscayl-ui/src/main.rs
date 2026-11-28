@@ -39,11 +39,39 @@ fn register_workspace_keybindings(cx: &mut App) {
     ]);
 }
 
+/// Tracks sidebar/modal visibility transitions to keep `"UpscaylWorkspace"` focus active for `Ctrl+V`/`Escape`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceFocusTracker {
+    pub prev_settings_visible: bool,
+    pub prev_model_picker_open: bool,
+}
+
+impl WorkspaceFocusTracker {
+    /// Evaluates whether focus must move back to the root workspace handle after a UI transition.
+    pub fn evaluate_focus_restore(
+        &mut self,
+        settings_visible: bool,
+        model_picker_open: bool,
+        workspace_is_focused: bool,
+        focused_is_rendered: bool,
+    ) -> bool {
+        let left_settings = self.prev_settings_visible && !settings_visible;
+        let opened_modal = !self.prev_model_picker_open && model_picker_open;
+        let stranded_focus = !settings_visible && !focused_is_rendered;
+
+        self.prev_settings_visible = settings_visible;
+        self.prev_model_picker_open = model_picker_open;
+
+        !workspace_is_focused && (left_settings || opened_modal || stranded_focus)
+    }
+}
+
 struct AppShell {
     state: Entity<UpscaylState>,
     settings_view: Entity<SettingsView>,
     model_picker: Entity<ModelPickerModal>,
     focus_handle: FocusHandle,
+    focus_tracker: WorkspaceFocusTracker,
     smoke_test: bool,
     smoke_quit_scheduled: bool,
 }
@@ -59,15 +87,51 @@ impl AppShell {
         let model_picker = cx.new(|_| ModelPickerModal::new(state.clone()));
         let focus_handle = cx.focus_handle();
 
-        let is_dark = state.read(cx).settings.theme == ThemeMode::Dark;
+        let (is_dark, initial_settings_visible, initial_modal_open) = {
+            let s = state.read(cx);
+            (
+                s.settings.theme == ThemeMode::Dark,
+                !s.sidebar_collapsed && s.sidebar_tab == SidebarTab::Settings,
+                s.model_picker_open,
+            )
+        };
         apply_window_dark_mode(window, is_dark);
         window.focus(&focus_handle, cx);
+
+        cx.observe_in(&state, window, |this, state, window, cx| {
+            let s = state.read(cx);
+            let settings_visible = !s.sidebar_collapsed && s.sidebar_tab == SidebarTab::Settings;
+            let modal_open = s.model_picker_open;
+            let workspace_is_focused = this.focus_handle.is_focused(window);
+            let focused_is_rendered = window
+                .focused(cx)
+                .is_some_and(|handle| handle.is_rendered(window));
+
+            if this.focus_tracker.evaluate_focus_restore(
+                settings_visible,
+                modal_open,
+                workspace_is_focused,
+                focused_is_rendered,
+            ) {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
+
+        cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus_handle, cx);
+        })
+        .detach();
 
         Self {
             state,
             settings_view,
             model_picker,
             focus_handle,
+            focus_tracker: WorkspaceFocusTracker {
+                prev_settings_visible: initial_settings_visible,
+                prev_model_picker_open: initial_modal_open,
+            },
             smoke_test,
             smoke_quit_scheduled: false,
         }
@@ -662,4 +726,34 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_workspace_focus_restore_on_leaving_settings_and_opening_modal() {
+        let mut tracker = WorkspaceFocusTracker {
+            prev_settings_visible: false,
+            prev_model_picker_open: false,
+        };
+
+        // Opening settings keeps focus free to move into inputs.
+        assert!(!tracker.evaluate_focus_restore(true, false, true, true));
+        // Typing inside a Settings StudioTextInput (workspace root not itself focused, input is rendered).
+        assert!(!tracker.evaluate_focus_restore(true, false, false, true));
+
+        // Switching back to Workflow (or collapsing sidebar) while an input held focus MUST restore workspace focus.
+        assert!(tracker.evaluate_focus_restore(false, false, false, true));
+
+        // Once workspace focus is restored, staying in Workflow does not churn focus.
+        assert!(!tracker.evaluate_focus_restore(false, false, true, true));
+
+        // Opening ModelPickerModal while workspace root isn't focused MUST restore focus so Escape works.
+        assert!(tracker.evaluate_focus_restore(false, true, false, true));
+
+        // If focus was stranded on an unmounted handle while Settings is closed, MUST restore workspace focus.
+        assert!(tracker.evaluate_focus_restore(false, true, false, false));
+    }
 }
