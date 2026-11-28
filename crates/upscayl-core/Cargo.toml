@@ -11,11 +11,12 @@ path = "src/bin/upscayl_core_cli.rs"
 [dependencies]
 anyhow.workspace = true
 flume.workspace = true
-image.workspace = true
 img-parts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
 windows.workspace = true
-winreg.workspace = true
+
+[dev-dependencies]
+image.workspace = true

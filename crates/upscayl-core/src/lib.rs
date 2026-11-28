@@ -2,8 +2,10 @@
 
 pub mod args;
 pub mod i18n;
+pub mod metadata;
 pub mod models;
 pub mod paths;
+pub mod runner;
 pub mod settings;
 pub mod sysinfo;
 
@@ -13,8 +15,10 @@ pub use args::{
     build_output_file_path, build_single_args, is_windows_path_too_long,
 };
 pub use i18n::{I18nParityReport, Language, check_key_parity, tr};
+pub use metadata::copy_image_metadata;
 pub use models::{BUILT_IN_MODELS, infer_model_scale, is_built_in_model, scan_custom_models};
 pub use paths::{RuntimePaths, resolve_runtime_paths};
+pub use runner::{UpscaleEvent, UpscaylRunner};
 pub use settings::{AppSettings, ThemeMode, settings_path};
 pub use sysinfo::{SystemSpecs, collect_system_info};
 

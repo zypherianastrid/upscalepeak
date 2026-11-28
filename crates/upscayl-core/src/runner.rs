@@ -1,0 +1,784 @@
+//! Async-friendly process runner for `upscayl-bin.exe` with progress parsing and cancellation.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::args::{
+    BatchJobConfig, DoubleJobConfig, SingleJobConfig, build_batch_args, build_batch_output_dir,
+    build_double_pass1_args, build_double_pass2_args, build_output_file_path, build_single_args,
+    is_windows_path_too_long,
+};
+use crate::metadata::copy_image_metadata;
+use crate::paths::RuntimePaths;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Events emitted by [`UpscaylRunner`] during single, double, and batch upscale runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UpscaleEvent {
+    Started,
+    Progress(f32),
+    Phase(String),
+    BatchFileDone,
+    Warning(String),
+    MetadataWarning(String),
+    Done(PathBuf),
+    Error(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedStderrLine {
+    Progress(f32),
+    Phase(&'static str),
+    SuccessMarker,
+    FatalHint(String),
+    Warning(String),
+}
+
+/// Parses a single `\r`- or `\n`-delimited stderr line from `upscayl-bin.exe`.
+pub fn parse_stderr_line(raw: &str) -> Option<ParsedStderrLine> {
+    let line = raw.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+
+    if lower.contains("invalid gpu") || lower.contains("failed") || lower.contains("error") {
+        return Some(ParsedStderrLine::FatalHint(line.to_string()));
+    }
+    if lower.contains("tile size") {
+        return Some(ParsedStderrLine::Warning(line.to_string()));
+    }
+    if lower.contains("successful") {
+        return Some(ParsedStderrLine::SuccessMarker);
+    }
+    if lower.contains("resizing") {
+        return Some(ParsedStderrLine::Phase("resizing"));
+    }
+    if lower.contains("converting") {
+        return Some(ParsedStderrLine::Phase("converting"));
+    }
+
+    if let Some(pct) = parse_progress_percentage(line) {
+        return Some(ParsedStderrLine::Progress(pct));
+    }
+
+    None
+}
+
+fn parse_progress_percentage(line: &str) -> Option<f32> {
+    // Handles both dot and locale-comma decimals, with or without `%`:
+    // e.g. "0,00%", "12.50%", "100.00", "50,00%".
+    if let Some(pct_idx) = line.find('%') {
+        let before = &line[..pct_idx];
+        let token = before
+            .rsplit(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+            .next()?;
+        if token.is_empty() {
+            return None;
+        }
+        let normalized = token.replace(',', ".");
+        let val: f32 = normalized.parse().ok()?;
+        return Some(val.clamp(0.0, 100.0));
+    }
+
+    // Without `%`, accept lines that are purely a decimal number (e.g. "100.00").
+    if line
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+        && (line.contains('.') || line.contains(','))
+    {
+        let normalized = line.replace(',', ".");
+        let val: f32 = normalized.parse().ok()?;
+        if (0.0..=100.0).contains(&val) {
+            return Some(val);
+        }
+    }
+
+    None
+}
+
+#[derive(Default)]
+struct RunnerState {
+    running: AtomicBool,
+    cancelled: AtomicBool,
+    active_child: Mutex<Option<Child>>,
+}
+
+struct RunningGuard<'a>(&'a RunnerState);
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.0.active_child.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Manages background execution and cancellation of `upscayl-bin.exe` jobs.
+#[derive(Clone, Default)]
+pub struct UpscaylRunner {
+    state: Arc<RunnerState>,
+}
+
+impl UpscaylRunner {
+    /// Creates a new idle [`UpscaylRunner`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` while an upscale job is actively running.
+    pub fn is_running(&self) -> bool {
+        self.state.running.load(Ordering::SeqCst)
+    }
+
+    /// Signals cancellation and kills any active child process immediately.
+    pub fn stop(&self) {
+        // Mark cancelled BEFORE killing so the wait thread emits Cancelled instead of Done/Error.
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.state.active_child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    fn begin_job(&self) -> Result<()> {
+        if self
+            .state
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            bail!("An upscale job is already running");
+        }
+        self.state.cancelled.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Starts a single-image upscale job on a background thread and returns the event receiver.
+    pub fn start_single(
+        &self,
+        paths: &RuntimePaths,
+        job: SingleJobConfig,
+    ) -> Result<flume::Receiver<UpscaleEvent>> {
+        let out_file = build_output_file_path(
+            &job.image_path,
+            &job.output_dir,
+            &job.model,
+            job.scale,
+            job.custom_width,
+            job.format,
+        );
+        if is_windows_path_too_long(&out_file) {
+            bail!(
+                "Output path exceeds Windows 255-character limit: {}",
+                out_file.display()
+            );
+        }
+
+        self.begin_job()?;
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::clone(&self.state);
+        let bin_path = paths.bin_path.clone();
+        let models_dir = paths.models_dir.clone();
+
+        thread::spawn(move || {
+            let _guard = RunningGuard(&state);
+            let _ = tx.send(UpscaleEvent::Started);
+
+            if !job.overwrite && out_file.exists() {
+                let _ = tx.send(UpscaleEvent::Warning(format!(
+                    "Output file already exists, skipping: {}",
+                    out_file.display()
+                )));
+                let _ = tx.send(UpscaleEvent::Done(out_file));
+                return;
+            }
+
+            if let Err(err) = fs::create_dir_all(&job.output_dir) {
+                let _ = tx.send(UpscaleEvent::Error(format!(
+                    "Failed to create output directory {}: {err}",
+                    job.output_dir.display()
+                )));
+                return;
+            }
+
+            let args = build_single_args(&job, &models_dir, &out_file);
+            match run_child_process(&state, &bin_path, &args, &tx, 0.0, 1.0, false) {
+                ChildOutcome::Success => {
+                    if job.copy_metadata {
+                        if let Err(err) = copy_image_metadata(&job.image_path, &out_file) {
+                            let _ = tx.send(UpscaleEvent::MetadataWarning(format!(
+                                "Metadata copy warning: {err:#}"
+                            )));
+                        }
+                    }
+                    let _ = tx.send(UpscaleEvent::Done(out_file));
+                }
+                ChildOutcome::Cancelled => {
+                    let _ = tx.send(UpscaleEvent::Cancelled);
+                }
+                ChildOutcome::Failed(msg) => {
+                    let _ = tx.send(UpscaleEvent::Error(msg));
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    /// Starts a two-pass Double Upscayl job on a background thread and returns the event receiver.
+    pub fn start_double(
+        &self,
+        paths: &RuntimePaths,
+        job: DoubleJobConfig,
+    ) -> Result<flume::Receiver<UpscaleEvent>> {
+        let out_file = build_output_file_path(
+            &job.image_path,
+            &job.output_dir,
+            &job.model,
+            job.scale,
+            job.custom_width,
+            job.format,
+        );
+        if is_windows_path_too_long(&out_file) {
+            bail!(
+                "Output path exceeds Windows 255-character limit: {}",
+                out_file.display()
+            );
+        }
+
+        self.begin_job()?;
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::clone(&self.state);
+        let bin_path = paths.bin_path.clone();
+        let models_dir = paths.models_dir.clone();
+
+        thread::spawn(move || {
+            let _guard = RunningGuard(&state);
+            let _ = tx.send(UpscaleEvent::Started);
+
+            if let Err(err) = fs::create_dir_all(&job.output_dir) {
+                let _ = tx.send(UpscaleEvent::Error(format!(
+                    "Failed to create output directory {}: {err}",
+                    job.output_dir.display()
+                )));
+                return;
+            }
+
+            let _ = tx.send(UpscaleEvent::Phase("pass1".to_string()));
+            let pass1_args = build_double_pass1_args(&job, &models_dir, &out_file);
+            match run_child_process(&state, &bin_path, &pass1_args, &tx, 0.0, 0.5, false) {
+                ChildOutcome::Success => {}
+                ChildOutcome::Cancelled => {
+                    let _ = tx.send(UpscaleEvent::Cancelled);
+                    return;
+                }
+                ChildOutcome::Failed(msg) => {
+                    let _ = tx.send(UpscaleEvent::Error(msg));
+                    return;
+                }
+            }
+
+            if state.cancelled.load(Ordering::SeqCst) {
+                let _ = tx.send(UpscaleEvent::Cancelled);
+                return;
+            }
+
+            let _ = tx.send(UpscaleEvent::Phase("pass2".to_string()));
+            let pass2_args = build_double_pass2_args(&job, &models_dir, &out_file);
+            match run_child_process(&state, &bin_path, &pass2_args, &tx, 50.0, 0.5, false) {
+                ChildOutcome::Success => {
+                    if job.copy_metadata {
+                        if let Err(err) = copy_image_metadata(&job.image_path, &out_file) {
+                            let _ = tx.send(UpscaleEvent::MetadataWarning(format!(
+                                "Metadata copy warning: {err:#}"
+                            )));
+                        }
+                    }
+                    let _ = tx.send(UpscaleEvent::Done(out_file));
+                }
+                ChildOutcome::Cancelled => {
+                    let _ = tx.send(UpscaleEvent::Cancelled);
+                }
+                ChildOutcome::Failed(msg) => {
+                    let _ = tx.send(UpscaleEvent::Error(msg));
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    /// Starts a batch-folder upscale job on a background thread and returns the event receiver.
+    pub fn start_batch(
+        &self,
+        paths: &RuntimePaths,
+        job: BatchJobConfig,
+    ) -> Result<flume::Receiver<UpscaleEvent>> {
+        let out_dir = build_batch_output_dir(
+            &job.output_dir,
+            &job.model,
+            job.scale,
+            job.custom_width,
+            job.format,
+        );
+        if is_windows_path_too_long(&out_dir) {
+            bail!(
+                "Output directory path exceeds Windows 255-character limit: {}",
+                out_dir.display()
+            );
+        }
+
+        self.begin_job()?;
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::clone(&self.state);
+        let bin_path = paths.bin_path.clone();
+        let models_dir = paths.models_dir.clone();
+
+        thread::spawn(move || {
+            let _guard = RunningGuard(&state);
+            let _ = tx.send(UpscaleEvent::Started);
+
+            if let Err(err) = fs::create_dir_all(&out_dir) {
+                let _ = tx.send(UpscaleEvent::Error(format!(
+                    "Failed to create batch output directory {}: {err}",
+                    out_dir.display()
+                )));
+                return;
+            }
+
+            let args = build_batch_args(&job, &models_dir, &out_dir);
+            match run_child_process(&state, &bin_path, &args, &tx, 0.0, 1.0, true) {
+                ChildOutcome::Success => {
+                    if job.copy_metadata {
+                        copy_batch_metadata(&job.batch_folder_path, &out_dir, &tx);
+                    }
+                    let _ = tx.send(UpscaleEvent::Done(out_dir));
+                }
+                ChildOutcome::Cancelled => {
+                    let _ = tx.send(UpscaleEvent::Cancelled);
+                }
+                ChildOutcome::Failed(msg) => {
+                    let _ = tx.send(UpscaleEvent::Error(msg));
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+}
+
+impl Drop for UpscaylRunner {
+    fn drop(&mut self) {
+        // Only kill if this is the last handle, or stop if a child is still alive while dropping
+        // the runner owned by the caller.
+        if Arc::strong_count(&self.state) <= 2 && self.is_running() {
+            self.stop();
+        }
+    }
+}
+
+enum ChildOutcome {
+    Success,
+    Cancelled,
+    Failed(String),
+}
+
+fn build_command(bin_path: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn run_child_process(
+    state: &RunnerState,
+    bin_path: &Path,
+    args: &[String],
+    tx: &flume::Sender<UpscaleEvent>,
+    progress_offset: f32,
+    progress_scale: f32,
+    batch_mode: bool,
+) -> ChildOutcome {
+    if state.cancelled.load(Ordering::SeqCst) {
+        return ChildOutcome::Cancelled;
+    }
+
+    let mut child = match build_command(bin_path, args).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return ChildOutcome::Failed(format!(
+                "Failed to spawn {}: {err}",
+                bin_path.display()
+            ));
+        }
+    };
+
+    let stderr = child.stderr.take();
+    let stdout = child.stdout.take();
+
+    {
+        let mut guard = match state.active_child.lock() {
+            Ok(g) => g,
+            Err(_) => return ChildOutcome::Failed("Runner state lock poisoned".to_string()),
+        };
+        *guard = Some(child);
+    }
+
+    // Race check: stop() may have run right before we inserted the child.
+    if state.cancelled.load(Ordering::SeqCst) {
+        if let Ok(mut guard) = state.active_child.lock() {
+            if let Some(c) = guard.as_mut() {
+                let _ = c.kill();
+            }
+        }
+    }
+
+    let stdout_handle = stdout.map(|mut out| {
+        thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = out.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+    });
+
+    let mut fatal_hint: Option<String> = None;
+    if let Some(mut err_pipe) = stderr {
+        read_delimited_lines(&mut err_pipe, |line| {
+            if let Some(parsed) = parse_stderr_line(line) {
+                match parsed {
+                    ParsedStderrLine::Progress(pct) => {
+                        let scaled = (progress_offset + pct * progress_scale).clamp(0.0, 100.0);
+                        let _ = tx.send(UpscaleEvent::Progress(scaled));
+                    }
+                    ParsedStderrLine::Phase(phase) => {
+                        let _ = tx.send(UpscaleEvent::Phase(phase.to_string()));
+                    }
+                    ParsedStderrLine::SuccessMarker => {
+                        let scaled = (progress_offset + 100.0 * progress_scale).clamp(0.0, 100.0);
+                        let _ = tx.send(UpscaleEvent::Progress(scaled));
+                        if batch_mode {
+                            let _ = tx.send(UpscaleEvent::BatchFileDone);
+                        }
+                    }
+                    ParsedStderrLine::FatalHint(msg) => {
+                        fatal_hint = Some(msg);
+                    }
+                    ParsedStderrLine::Warning(msg) => {
+                        let _ = tx.send(UpscaleEvent::Warning(msg));
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(handle) = stdout_handle {
+        let _ = handle.join();
+    }
+
+    let status = {
+        let mut guard = match state.active_child.lock() {
+            Ok(g) => g,
+            Err(_) => return ChildOutcome::Failed("Runner state lock poisoned".to_string()),
+        };
+        match guard.take() {
+            Some(mut c) => c.wait(),
+            None => return ChildOutcome::Cancelled,
+        }
+    };
+
+    if state.cancelled.load(Ordering::SeqCst) {
+        return ChildOutcome::Cancelled;
+    }
+
+    match status {
+        Ok(exit) if exit.success() => {
+            if let Some(hint) = fatal_hint {
+                ChildOutcome::Failed(hint)
+            } else {
+                ChildOutcome::Success
+            }
+        }
+        Ok(exit) => {
+            let detail = fatal_hint.unwrap_or_else(|| format!("upscayl-bin exited with {exit}"));
+            ChildOutcome::Failed(detail)
+        }
+        Err(err) => ChildOutcome::Failed(format!("Failed waiting for upscayl-bin: {err}")),
+    }
+}
+
+fn read_delimited_lines<R: Read, F: FnMut(&str)>(reader: &mut R, mut on_line: F) {
+    let mut buf = [0u8; 1024];
+    let mut line_buf = Vec::with_capacity(256);
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !line_buf.is_empty() {
+                            let text = String::from_utf8_lossy(&line_buf);
+                            on_line(&text);
+                            line_buf.clear();
+                        }
+                    } else {
+                        line_buf.push(b);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !line_buf.is_empty() {
+        let text = String::from_utf8_lossy(&line_buf);
+        on_line(&text);
+    }
+}
+
+fn copy_batch_metadata(src_dir: &Path, dst_dir: &Path, tx: &flume::Sender<UpscaleEvent>) {
+    let Ok(src_entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    let mut src_by_stem: HashMap<String, PathBuf> = HashMap::new();
+    for entry in src_entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                src_by_stem.insert(stem.to_string(), p);
+            }
+        }
+    }
+
+    let Ok(dst_entries) = fs::read_dir(dst_dir) else {
+        return;
+    };
+    for entry in dst_entries.flatten() {
+        let dst_path = entry.path();
+        if !dst_path.is_file() {
+            continue;
+        }
+        let Some(dst_stem) = dst_path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(src_path) = src_by_stem.get(dst_stem) {
+            if let Err(err) = copy_image_metadata(src_path, &dst_path) {
+                let _ = tx.send(UpscaleEvent::MetadataWarning(format!(
+                    "Metadata copy warning for {}: {err:#}",
+                    dst_path.display()
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    #[test]
+    fn test_parse_stderr_lines_variants() {
+        assert_eq!(
+            parse_stderr_line("0,00%"),
+            Some(ParsedStderrLine::Progress(0.0))
+        );
+        assert_eq!(
+            parse_stderr_line("12.50%"),
+            Some(ParsedStderrLine::Progress(12.5))
+        );
+        assert_eq!(
+            parse_stderr_line("25,00%"),
+            Some(ParsedStderrLine::Progress(25.0))
+        );
+        assert_eq!(
+            parse_stderr_line("100.00"),
+            Some(ParsedStderrLine::Progress(100.0))
+        );
+        assert_eq!(
+            parse_stderr_line("Resizing image..."),
+            Some(ParsedStderrLine::Phase("resizing"))
+        );
+        assert_eq!(
+            parse_stderr_line("converting output format"),
+            Some(ParsedStderrLine::Phase("converting"))
+        );
+        assert_eq!(
+            parse_stderr_line("🙌 Upscayled Successfully!"),
+            Some(ParsedStderrLine::SuccessMarker)
+        );
+        assert!(matches!(
+            parse_stderr_line("Invalid GPU device specified"),
+            Some(ParsedStderrLine::FatalHint(_))
+        ));
+        assert!(matches!(
+            parse_stderr_line("vkQueueSubmit failed -4"),
+            Some(ParsedStderrLine::FatalHint(_))
+        ));
+        assert!(matches!(
+            parse_stderr_line("Error: cannot decode input"),
+            Some(ParsedStderrLine::FatalHint(_))
+        ));
+        assert!(matches!(
+            parse_stderr_line("tile size adjusted to 32"),
+            Some(ParsedStderrLine::Warning(_))
+        ));
+        assert_eq!(
+            parse_stderr_line("[0 NVIDIA GeForce GTX 1050]  queueC=2[8]  queueG=0[16]"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_read_delimited_lines_handles_cr_and_lf() {
+        let mut stream = Cursor::new(b"0,00%\r25,00%\r50,00%\n100.00\r\n");
+        let mut lines = Vec::new();
+        read_delimited_lines(&mut stream, |line| lines.push(line.to_string()));
+        assert_eq!(lines, vec!["0,00%", "25,00%", "50,00%", "100.00"]);
+    }
+
+    #[test]
+    fn test_runner_stop_and_drop_cancel_active_child() {
+        let runner = UpscaylRunner::new();
+        assert!(runner.begin_job().is_ok());
+
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::clone(&runner.state);
+
+        // Spawn a real long-lived Windows process (`cmd /c ping -n 30 127.0.0.1`) and kill it via stop().
+        let handle = thread::spawn(move || {
+            let _guard = RunningGuard(&state);
+            let _ = tx.send(UpscaleEvent::Started);
+            let args = vec![
+                "/C".to_string(),
+                "ping".to_string(),
+                "-n".to_string(),
+                "30".to_string(),
+                "127.0.0.1".to_string(),
+            ];
+            let outcome = run_child_process(
+                &state,
+                Path::new("cmd.exe"),
+                &args,
+                &tx,
+                0.0,
+                1.0,
+                false,
+            );
+            match outcome {
+                ChildOutcome::Cancelled => {
+                    let _ = tx.send(UpscaleEvent::Cancelled);
+                }
+                ChildOutcome::Success => {
+                    let _ = tx.send(UpscaleEvent::Done(PathBuf::from("unexpected")));
+                }
+                ChildOutcome::Failed(e) => {
+                    let _ = tx.send(UpscaleEvent::Error(e));
+                }
+            }
+        });
+
+        // Wait until child is registered, then stop()
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, UpscaleEvent::Started);
+        for _ in 0..50 {
+            if runner
+                .state
+                .active_child
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        runner.stop();
+
+        let terminal = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(terminal, UpscaleEvent::Cancelled);
+        handle.join().unwrap();
+        assert!(!runner.is_running());
+    }
+
+    #[test]
+    fn test_runner_drop_kills_active_child() {
+        let (tx, rx) = flume::unbounded();
+        let handle = {
+            let runner = UpscaylRunner::new();
+            assert!(runner.begin_job().is_ok());
+            let state = Arc::clone(&runner.state);
+
+            let handle = thread::spawn(move || {
+                let _guard = RunningGuard(&state);
+                let _ = tx.send(UpscaleEvent::Started);
+                let args = vec![
+                    "/C".to_string(),
+                    "ping".to_string(),
+                    "-n".to_string(),
+                    "30".to_string(),
+                    "127.0.0.1".to_string(),
+                ];
+                let outcome = run_child_process(
+                    &state,
+                    Path::new("cmd.exe"),
+                    &args,
+                    &tx,
+                    0.0,
+                    1.0,
+                    false,
+                );
+                if matches!(outcome, ChildOutcome::Cancelled) {
+                    let _ = tx.send(UpscaleEvent::Cancelled);
+                }
+            });
+
+            let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(first, UpscaleEvent::Started);
+            for _ in 0..50 {
+                if runner
+                    .state
+                    .active_child
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Dropping `runner` here must kill the active child.
+            handle
+        };
+
+        let terminal = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(terminal, UpscaleEvent::Cancelled);
+        handle.join().unwrap();
+    }
+}
