@@ -57,3 +57,6 @@ flags.ts
 dockerfile
 /target/
 /.superpowers/
+__pycache__/
+*.py[cod]
+.pytest_cache/
