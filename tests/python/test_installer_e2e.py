@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SETUP_EXE = ROOT / "dist" / "Upscayl-2.15.0-Setup-x64.exe"
-INSTALLER_RELEASE_EXE = ROOT / "target" / "release" / "upscayl-installer.exe"
-PAYLOAD_MAGIC = b"UPSCAYL1"
+SETUP_EXE = ROOT / "dist" / "UpscalePeak-1.0.0-Setup-x64.exe"
+INSTALLER_RELEASE_EXE = ROOT / "target" / "release" / "upscalepeak-installer.exe"
+PAYLOAD_MAGIC = b"UPSCPK01"
 
 
 def parse_pe_header(exe_path: Path) -> dict:
@@ -61,7 +61,7 @@ def test_installer_smoke_test_exits_zero():
         timeout=15,
     )
     assert res.returncode == 0, (
-        f"upscayl-installer --smoke-test failed ({res.returncode}):\n"
+        f"upscalepeak-installer --smoke-test failed ({res.returncode}):\n"
         f"stdout: {res.stdout}\nstderr: {res.stderr}"
     )
 
@@ -69,10 +69,10 @@ def test_installer_smoke_test_exits_zero():
 def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
     assert SETUP_EXE.is_file(), f"Missing built setup exe: {SETUP_EXE}"
 
-    install_dir = tmp_path / "Upscayl Install Test"
-    test_reg_subkey = rf"Software\UpscaylInstallerTest\{os.getpid()}_{int(time.time() * 1000)}"
+    install_dir = tmp_path / "UpscalePeak Install Test"
+    test_reg_subkey = rf"Software\UpscalePeakInstallerTest\{os.getpid()}_{int(time.time() * 1000)}"
     env = os.environ.copy()
-    env["UPSCAYL_TEST_UNINSTALL_REG"] = test_reg_subkey
+    env["UPSCALEPEAK_TEST_UNINSTALL_REG"] = test_reg_subkey
 
     try:
         # 1. Silent install to custom path with shortcuts suppressed
@@ -94,11 +94,11 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
         )
 
         # 2. Verify extracted runtime layout
-        installed_exe = install_dir / "upscayl.exe"
-        installed_bin = install_dir / "bin" / "upscayl-bin.exe"
+        installed_exe = install_dir / "upscalepeak.exe"
+        installed_bin = install_dir / "bin" / "upscalepeak-bin.exe"
         installed_vcomp = install_dir / "bin" / "vcomp140.dll"
-        installed_model = install_dir / "models" / "upscayl-standard-4x.bin"
-        installed_icon = install_dir / "assets" / "icons" / "upscayl.ico"
+        installed_model = install_dir / "models" / "animesharp-4x.bin"
+        installed_icon = install_dir / "assets" / "icons" / "upscalepeak.ico"
         uninstall_exe = install_dir / "uninstall.exe"
 
         for expected in [
@@ -120,12 +120,12 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
             display_version, _ = winreg.QueryValueEx(key, "DisplayVersion")
             install_loc, _ = winreg.QueryValueEx(key, "InstallLocation")
             uninstall_str, _ = winreg.QueryValueEx(key, "UninstallString")
-            assert display_name == "Upscayl"
-            assert display_version == "2.15.0"
+            assert display_name == "UpscalePeak"
+            assert display_version == "1.0.0"
             assert Path(install_loc) == install_dir
             assert str(uninstall_exe) in uninstall_str
 
-        # 4. Run installed upscayl.exe --smoke-test
+        # 4. Run installed upscalepeak.exe --smoke-test
         smoke_res = subprocess.run(
             [str(installed_exe), "--smoke-test"],
             capture_output=True,
@@ -133,7 +133,7 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
             timeout=15,
         )
         assert smoke_res.returncode == 0, (
-            f"Installed upscayl.exe --smoke-test failed ({smoke_res.returncode}):\n"
+            f"Installed upscalepeak.exe --smoke-test failed ({smoke_res.returncode}):\n"
             f"stdout: {smoke_res.stdout}\nstderr: {smoke_res.stderr}"
         )
 
@@ -161,7 +161,7 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
                 break
             time.sleep(0.25)
 
-        assert not installed_exe.exists(), "upscayl.exe still exists after uninstall"
+        assert not installed_exe.exists(), "upscalepeak.exe still exists after uninstall"
         assert not uninstall_exe.exists(), "uninstall.exe still exists after self-delete"
         assert not install_dir.exists(), f"install_dir still exists after uninstall: {install_dir}"
     finally:
@@ -171,6 +171,6 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
         except OSError:
             pass
         try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\UpscaylInstallerTest")
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\UpscalePeakInstallerTest")
         except OSError:
             pass

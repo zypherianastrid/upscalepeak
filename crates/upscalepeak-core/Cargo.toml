@@ -1,0 +1,23 @@
+[package]
+name = "upscalepeak-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "upscalepeak-core-cli"
+path = "src/bin/upscalepeak_core_cli.rs"
+
+[dependencies]
+anyhow.workspace = true
+flume.workspace = true
+half.workspace = true
+image.workspace = true
+img-parts.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+windows.workspace = true

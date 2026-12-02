@@ -221,9 +221,9 @@ def main() -> None:
     build_ico(
         ICONS_DIR / "icon-128.png",
         ICONS_DIR / "icon-512.png",
-        ICONS_DIR / "upscayl.ico",
+        ICONS_DIR / "upscalepeak.ico",
     )
-    print(f"Generated {ICONS_DIR / 'upscayl.ico'}")
+    print(f"Generated {ICONS_DIR / 'upscalepeak.ico'}")
 
 
 if __name__ == "__main__":

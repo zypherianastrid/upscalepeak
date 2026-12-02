@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "target" / "debug" / "upscayl-core-cli.exe"
+CLI = ROOT / "target" / "debug" / "upscalepeak-core-cli.exe"
 SAMPLE_JPEG = ROOT / "to_upscale.jpeg"
 
 
@@ -58,7 +58,7 @@ def parse_jpeg_dimensions_and_segments(data: bytes) -> tuple[int, int, list[tupl
     return width, height, segments
 
 
-def inject_synthetic_exif_into_jpeg(src_jpeg: Path, dst_jpeg: Path, marker_text: bytes = b"UpscaylTest") -> None:
+def inject_synthetic_exif_into_jpeg(src_jpeg: Path, dst_jpeg: Path, marker_text: bytes = b"UpscalePeakTest") -> None:
     raw = src_jpeg.read_bytes()
     assert raw[:2] == b"\xff\xd8"
     # Minimal valid TIFF little-endian IFD0 with 1 ASCII tag (Make = 0x010F)
@@ -89,7 +89,7 @@ def test_run_single_upscale_dimensions_and_skip_when_exists(tmp_path):
             str(CLI), "--run-single",
             "--input", str(SAMPLE_JPEG),
             "--output-dir", str(out_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "png",
         ],
@@ -114,7 +114,7 @@ def test_run_single_upscale_dimensions_and_skip_when_exists(tmp_path):
             str(CLI), "--run-single",
             "--input", str(SAMPLE_JPEG),
             "--output-dir", str(out_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "png",
         ],
@@ -131,7 +131,7 @@ def test_run_single_upscale_dimensions_and_skip_when_exists(tmp_path):
             str(CLI), "--run-single",
             "--input", str(SAMPLE_JPEG),
             "--output-dir", str(out_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "png",
             "--overwrite",
@@ -146,22 +146,22 @@ def test_run_single_upscale_dimensions_and_skip_when_exists(tmp_path):
 
 def test_run_single_copy_metadata_preserves_exif_to_jpg_and_png(tmp_path):
     exif_src = tmp_path / "with_exif.jpeg"
-    inject_synthetic_exif_into_jpeg(SAMPLE_JPEG, exif_src, b"UpscaylCamera")
+    inject_synthetic_exif_into_jpeg(SAMPLE_JPEG, exif_src, b"UpscalePeakCamera")
 
-    # 1) Without --copy-metadata -> upscayl-bin strips EXIF
+    # 1) Without --copy-metadata -> upscalepeak-bin strips EXIF
     no_meta_dir = tmp_path / "no_meta"
     subprocess.run(
         [
             str(CLI), "--run-single",
             "--input", str(exif_src),
             "--output-dir", str(no_meta_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "jpg",
         ],
         capture_output=True, text=True, check=True,
     )
-    no_meta_out = no_meta_dir / "with_exif_upscayl_4x_upscayl-lite-4x.jpg"
+    no_meta_out = no_meta_dir / "with_exif_upscalepeak_4x_realesr-general-v3-4x.jpg"
     _, _, no_meta_segs = parse_jpeg_dimensions_and_segments(no_meta_out.read_bytes())
     assert not any(m == 0xE1 and p.startswith(b"Exif\x00\x00") for m, p in no_meta_segs)
 
@@ -172,7 +172,7 @@ def test_run_single_copy_metadata_preserves_exif_to_jpg_and_png(tmp_path):
             str(CLI), "--run-single",
             "--input", str(exif_src),
             "--output-dir", str(jpg_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "jpg",
             "--copy-metadata",
@@ -186,7 +186,7 @@ def test_run_single_copy_metadata_preserves_exif_to_jpg_and_png(tmp_path):
     assert (jw, jh) == (1024, 1024)
     exif_segs = [p for m, p in jpg_segs if m == 0xE1 and p.startswith(b"Exif\x00\x00")]
     assert len(exif_segs) == 1
-    assert b"UpscaylCamera" in exif_segs[0]
+    assert b"UpscalePeakCamera" in exif_segs[0]
 
     # 3) With --copy-metadata -> PNG receives eXIf chunk
     png_dir = tmp_path / "with_meta_png"
@@ -195,7 +195,7 @@ def test_run_single_copy_metadata_preserves_exif_to_jpg_and_png(tmp_path):
             str(CLI), "--run-single",
             "--input", str(exif_src),
             "--output-dir", str(png_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "png",
             "--copy-metadata",
@@ -209,7 +209,7 @@ def test_run_single_copy_metadata_preserves_exif_to_jpg_and_png(tmp_path):
     assert (pw, ph) == (1024, 1024)
     exif_chunks = [payload for ctype, payload in png_chunks if ctype == b"eXIf"]
     assert len(exif_chunks) == 1
-    assert b"UpscaylCamera" in exif_chunks[0]
+    assert b"UpscalePeakCamera" in exif_chunks[0]
 
 
 def test_run_batch_copies_metadata_and_skips_sidecar_files(tmp_path):
@@ -230,7 +230,7 @@ def test_run_batch_copies_metadata_and_skips_sidecar_files(tmp_path):
             str(CLI), "--run-batch",
             "--input", str(batch_in),
             "--output-dir", str(batch_out_parent),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--format", "png",
             "--copy-metadata",
@@ -265,7 +265,7 @@ def test_run_double_upscales_two_passes_and_preserves_metadata(tmp_path):
             str(CLI), "--run-double",
             "--input", str(exif_src),
             "--output-dir", str(out_dir),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "2",
             "--format", "jpg",
             "--copy-metadata",

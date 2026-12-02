@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Upscayl release binaries, stage runtime assets, and pack Setup-x64.exe."""
+"""Build UpscalePeak release binaries, stage runtime assets, and pack Setup-x64.exe."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.15.0"
+VERSION = "1.0.0"
 STAGING_DIR = ROOT / "target" / "staging"
 DIST_DIR = ROOT / "dist"
-OUTPUT_SETUP_EXE = DIST_DIR / f"Upscayl-{VERSION}-Setup-x64.exe"
-PAYLOAD_MAGIC = b"UPSCAYL1"
+OUTPUT_SETUP_EXE = DIST_DIR / f"UpscalePeak-{VERSION}-Setup-x64.exe"
+PAYLOAD_MAGIC = b"UPSCPK01"
 
 
 def run_step(cmd: list[str], label: str) -> None:
@@ -35,13 +35,20 @@ def stage_runtime_files() -> int:
     (STAGING_DIR / "models").mkdir(parents=True, exist_ok=True)
     (STAGING_DIR / "assets" / "icons").mkdir(parents=True, exist_ok=True)
 
-    ui_exe = ROOT / "target" / "release" / "upscayl.exe"
+    ui_exe = ROOT / "target" / "release" / "upscalepeak.exe"
     if not ui_exe.is_file():
         raise FileNotFoundError(f"Missing built UI executable: {ui_exe}")
-    shutil.copy2(ui_exe, STAGING_DIR / "upscayl.exe")
+    shutil.copy2(ui_exe, STAGING_DIR / "upscalepeak.exe")
+
+    # Copy ONNX Runtime / DirectML shared libraries if emitted alongside upscalepeak.exe
+    release_dir = ROOT / "target" / "release"
+    for dll_path in release_dir.glob("*.dll"):
+        name_lower = dll_path.name.lower()
+        if "onnxruntime" in name_lower or name_lower == "directml.dll":
+            shutil.copy2(dll_path, STAGING_DIR / dll_path.name)
 
     win_bin_dir = ROOT / "resources" / "win" / "bin"
-    for filename in ("upscayl-bin.exe", "vcomp140.dll", "vcomp140d.dll"):
+    for filename in ("upscalepeak-bin.exe", "vcomp140.dll", "vcomp140d.dll"):
         src = win_bin_dir / filename
         if not src.is_file():
             raise FileNotFoundError(f"Missing runtime binary: {src}")
@@ -54,10 +61,10 @@ def stage_runtime_files() -> int:
     for model_file in model_files:
         shutil.copy2(model_file, STAGING_DIR / "models" / model_file.name)
 
-    ico_src = ROOT / "assets" / "icons" / "upscayl.ico"
+    ico_src = ROOT / "assets" / "icons" / "upscalepeak.ico"
     if not ico_src.is_file():
         raise FileNotFoundError(f"Missing application icon: {ico_src}")
-    shutil.copy2(ico_src, STAGING_DIR / "assets" / "icons" / "upscayl.ico")
+    shutil.copy2(ico_src, STAGING_DIR / "assets" / "icons" / "upscalepeak.ico")
 
     return sum(1 for p in STAGING_DIR.rglob("*") if p.is_file())
 
@@ -80,19 +87,19 @@ def main() -> int:
     t_start = time.monotonic()
 
     run_step(
-        ["cargo", "build", "--release", "-p", "upscayl-ui", "--offline"],
-        "Build upscayl-ui (release)",
+        ["cargo", "build", "--release", "-p", "upscalepeak-ui", "--offline"],
+        "Build upscalepeak-ui (release)",
     )
     run_step(
-        ["cargo", "build", "--release", "-p", "upscayl-installer", "--offline"],
-        "Build upscayl-installer (release)",
+        ["cargo", "build", "--release", "-p", "upscalepeak-installer", "--offline"],
+        "Build upscalepeak-installer (release)",
     )
 
     staged_count = stage_runtime_files()
     print(f"[build_installer] Staged {staged_count} files in {STAGING_DIR}", flush=True)
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    installer_exe = ROOT / "target" / "release" / "upscayl-installer.exe"
+    installer_exe = ROOT / "target" / "release" / "upscalepeak-installer.exe"
     if not installer_exe.is_file():
         raise FileNotFoundError(f"Missing built installer executable: {installer_exe}")
 

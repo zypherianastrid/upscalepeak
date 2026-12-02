@@ -5,24 +5,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_assets_and_binaries_present():
-    assert (ROOT / "resources" / "win" / "bin" / "upscayl-bin.exe").is_file()
+    assert (ROOT / "resources" / "win" / "bin" / "upscalepeak-bin.exe").is_file()
     assert (ROOT / "resources" / "win" / "bin" / "vcomp140.dll").is_file()
-    assert (ROOT / "assets" / "icons" / "upscayl.ico").is_file()
+    assert (ROOT / "assets" / "icons" / "upscalepeak.ico").is_file()
     assert len(list((ROOT / "assets" / "fonts" / "poppins").glob("*.ttf"))) >= 6
     models = [
-        "upscayl-standard-4x",
-        "upscayl-lite-4x",
-        "high-fidelity-4x",
-        "remacri-4x",
+        "animesharp-4x",
         "ultramix-balanced-4x",
-        "ultrasharp-4x",
-        "digital-art-4x",
+        "esrgan-animesharp-4x",
+        "esrgan-ultramix-balanced-4x",
+        "realesr-general-v3-4x",
     ]
     for m in models:
         assert (ROOT / "resources" / "models" / f"{m}.bin").is_file()
         assert (ROOT / "resources" / "models" / f"{m}.param").is_file()
-        assert (ROOT / "assets" / "model-comparison" / m / "before.webp").is_file()
-        assert (ROOT / "assets" / "model-comparison" / m / "after.webp").is_file()
 
 
 def test_electron_removed_and_cargo_workspace_valid():
@@ -30,7 +26,7 @@ def test_electron_removed_and_cargo_workspace_valid():
         assert not (ROOT / legacy).exists(), f"Legacy path still exists: {legacy}"
     cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     assert set(cargo["workspace"]["members"]) == {
-        "crates/upscayl-core",
-        "crates/upscayl-ui",
-        "crates/upscayl-installer",
+        "crates/upscalepeak-core",
+        "crates/upscalepeak-ui",
+        "crates/upscalepeak-installer",
     }

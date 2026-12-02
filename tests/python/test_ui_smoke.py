@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-DEBUG_EXE = ROOT / "target" / "debug" / "upscayl.exe"
-RELEASE_EXE = ROOT / "target" / "release" / "upscayl.exe"
+DEBUG_EXE = ROOT / "target" / "debug" / "upscalepeak.exe"
+RELEASE_EXE = ROOT / "target" / "release" / "upscalepeak.exe"
 
 
 def parse_pe_info(exe_path: Path) -> dict:

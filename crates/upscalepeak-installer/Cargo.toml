@@ -1,0 +1,20 @@
+[package]
+name = "upscalepeak-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flume.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+raw-window-handle = "0.6"
+tar.workspace = true
+unicode-segmentation = "1"
+windows.workspace = true
+winreg.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true

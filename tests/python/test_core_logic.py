@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "target" / "debug" / "upscayl-core-cli.exe"
+CLI = ROOT / "target" / "debug" / "upscalepeak-core-cli.exe"
 
 
 def test_core_cli_double_args_and_i18n(tmp_path):
@@ -14,7 +14,7 @@ def test_core_cli_double_args_and_i18n(tmp_path):
             "--mode", "double",
             "--input", str(ROOT / "to_upscale.jpeg"),
             "--output-dir", str(tmp_path),
-            "--model", "upscayl-standard-4x",
+            "--model", "animesharp-4x",
             "--scale", "4",
             "--format", "png",
             "--compression", "20",
@@ -28,7 +28,7 @@ def test_core_cli_double_args_and_i18n(tmp_path):
     assert "-c" not in data["pass1"] and "-x" not in data["pass1"]
     assert "-s" not in data["pass1"]  # model scale 4 == requested scale 4
     assert "-c" in data["pass2"] and "-x" in data["pass2"]
-    assert data["out_file"].endswith("to_upscale_upscayl_4x_upscayl-standard-4x.png")
+    assert data["out_file"].endswith("to_upscale_upscalepeak_4x_animesharp-4x.png")
 
     i18n = subprocess.run([str(CLI), "--check-i18n"], capture_output=True, text=True, check=True)
     i18n_data = json.loads(i18n.stdout)
@@ -60,7 +60,7 @@ def test_core_cli_single_and_batch_args(tmp_path):
     assert "-g" in args and args[args.index("-g") + 1] == "0"
     assert "-f" in args and args[args.index("-f") + 1] == "jpg"
     assert "-c" in args and args[args.index("-c") + 1] == "85"
-    assert single_data["out_file"].endswith("to_upscale_upscayl_2x_remacri-4x.jpg")
+    assert single_data["out_file"].endswith("to_upscale_upscalepeak_2x_remacri-4x.jpg")
 
     # Batch mode with custom width -> omits -s, includes -w
     batch_in = tmp_path / "batch_in"
@@ -71,7 +71,7 @@ def test_core_cli_single_and_batch_args(tmp_path):
             "--mode", "batch",
             "--input", str(batch_in),
             "--output-dir", str(tmp_path),
-            "--model", "upscayl-lite-4x",
+            "--model", "realesr-general-v3-4x",
             "--scale", "4",
             "--custom-width", "1920",
             "--format", "webp",
@@ -83,18 +83,18 @@ def test_core_cli_single_and_batch_args(tmp_path):
     b_args = batch_data["args"]
     assert "-s" not in b_args
     assert "-w" in b_args and b_args[b_args.index("-w") + 1] == "1920"
-    assert batch_data["out_dir"].endswith("upscayl_webp_upscayl-lite-4x_1920px")
+    assert batch_data["out_dir"].endswith("upscalepeak_webp_realesr-general-v3-4x_1920px")
 
 
 def test_core_cli_scan_models_and_sysinfo(tmp_path):
-    # Built-in models folder should scan 7 models
+    # Built-in models folder should scan 5 models
     res_valid = subprocess.run(
         [str(CLI), "--scan-models", str(ROOT / "resources" / "models")],
         capture_output=True, text=True, check=True,
     )
     models_data = json.loads(res_valid.stdout)
-    assert models_data["count"] == 7
-    assert "upscayl-standard-4x" in models_data["models"]
+    assert models_data["count"] == 5
+    assert "animesharp-4x" in models_data["models"]
 
     # Empty folder should fail cleanly
     empty_dir = tmp_path / "empty_models"

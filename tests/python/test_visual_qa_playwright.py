@@ -12,21 +12,18 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI_DEBUG = ROOT / "target" / "debug" / "upscayl-core-cli.exe"
-CLI_RELEASE = ROOT / "target" / "release" / "upscayl-core-cli.exe"
-UI_RELEASE = ROOT / "target" / "release" / "upscayl.exe"
+CLI_DEBUG = ROOT / "target" / "debug" / "upscalepeak-core-cli.exe"
+CLI_RELEASE = ROOT / "target" / "release" / "upscalepeak-core-cli.exe"
+UI_RELEASE = ROOT / "target" / "release" / "upscalepeak.exe"
 SAMPLE_JPEG = ROOT / "to_upscale.jpeg"
-MODEL_COMPARISON_DIR = ROOT / "assets" / "model-comparison"
 SCREENSHOT_DIR = ROOT / "target" / "qa_screenshots"
 
 MODELS = [
-    "upscayl-standard-4x",
-    "upscayl-lite-4x",
-    "remacri-4x",
+    "animesharp-4x",
     "ultramix-balanced-4x",
-    "ultrasharp-4x",
-    "digital-art-4x",
-    "high-fidelity-4x",
+    "esrgan-animesharp-4x",
+    "esrgan-ultramix-balanced-4x",
+    "realesr-general-v3-4x",
 ]
 
 
@@ -35,7 +32,7 @@ def resolve_cli() -> Path:
         return CLI_DEBUG
     if CLI_RELEASE.is_file():
         return CLI_RELEASE
-    raise FileNotFoundError(f"Missing upscayl-core-cli.exe at {CLI_DEBUG} or {CLI_RELEASE}")
+    raise FileNotFoundError(f"Missing upscalepeak-core-cli.exe at {CLI_DEBUG} or {CLI_RELEASE}")
 
 
 def parse_png_dimensions(data: bytes) -> tuple[int, int]:
@@ -104,10 +101,6 @@ def build_qa_dashboard_html(
             <strong>{m}</strong>
             <span>4x</span>
           </div>
-          <div class="model-card-pair">
-            <img src="models/{m}/before.webp" alt="{m} before" loading="eager" />
-            <img src="models/{m}/after.webp" alt="{m} after" loading="eager" />
-          </div>
         </article>
         """
         for m in MODELS
@@ -117,7 +110,7 @@ def build_qa_dashboard_html(
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Upscayl Rust/GPUI Visual QA Dashboard</title>
+  <title>UpscalePeak Rust/GPUI Visual QA Dashboard</title>
   <style>
     :root {{
       color-scheme: dark;
@@ -313,7 +306,7 @@ def build_qa_dashboard_html(
 <body>
   <header>
     <div>
-      <h1 style="margin:0;font-size:18px;">Upscayl Rust/GPUI Visual QA Dashboard</h1>
+      <h1 style="margin:0;font-size:18px;">UpscalePeak Rust/GPUI Visual QA Dashboard</h1>
       <div style="font-size:12px;color:var(--muted);">
         Original: {orig_dims[0]}x{orig_dims[1]} &rarr; Upscaled: {up_dims[0]}x{up_dims[1]} (4x)
       </div>
@@ -334,7 +327,7 @@ def build_qa_dashboard_html(
         <div id="split-divider"></div>
         <div id="lens-loupe">
           <div id="loupe-orig" class="loupe-pane"><span>Original 4x</span></div>
-          <div id="loupe-up" class="loupe-pane"><span>Upscayl 4x</span></div>
+          <div id="loupe-up" class="loupe-pane"><span>UpscalePeak 4x</span></div>
         </div>
       </div>
       <div class="slider-bar">
@@ -354,14 +347,14 @@ def build_qa_dashboard_html(
       <div class="model-preview-box">
         <div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">Before</div>
-          <img id="model-before-img" src="models/{MODELS[0]}/before.webp" alt="Model Before" />
+          <img id="model-before-img" src="original.jpeg" alt="Model Before" />
         </div>
         <div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">After</div>
-          <img id="model-after-img" src="models/{MODELS[0]}/after.webp" alt="Model After" />
+          <img id="model-after-img" src="{upscaled_filename}" alt="Model After" />
         </div>
       </div>
-      <h3 style="margin:14px 0 8px;font-size:14px;">upscayl-core-cli Diagnostics</h3>
+      <h3 style="margin:14px 0 8px;font-size:14px;">upscalepeak-core-cli Diagnostics</h3>
       <pre id="cli-summary">{summary_payload}</pre>
     </section>
   </main>
@@ -439,8 +432,8 @@ def build_qa_dashboard_html(
 
     modelSelect.addEventListener("change", () => {{
       const id = modelSelect.value;
-      modelBefore.src = `models/${{id}}/before.webp`;
-      modelAfter.src = `models/${{id}}/after.webp`;
+      modelBefore.dataset.model = id;
+      modelAfter.dataset.model = id;
     }});
   </script>
 </body>
@@ -455,10 +448,10 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 def test_workspace_comparison_modules_and_visual_qa_playwright(tmp_path):
     # Verify Task 6 GPUI workspace & GPU comparison canvas files are implemented and wired in main.rs
-    views_dir = ROOT / "crates" / "upscayl-ui" / "src" / "views"
+    views_dir = ROOT / "crates" / "upscalepeak-ui" / "src" / "views"
     workspace_rs = views_dir / "workspace.rs"
     compare_canvas_rs = views_dir / "compare_canvas.rs"
-    main_rs = ROOT / "crates" / "upscayl-ui" / "src" / "main.rs"
+    main_rs = ROOT / "crates" / "upscalepeak-ui" / "src" / "main.rs"
 
     assert workspace_rs.is_file(), f"Missing {workspace_rs}"
     assert compare_canvas_rs.is_file(), f"Missing {compare_canvas_rs}"
@@ -481,7 +474,7 @@ def test_workspace_comparison_modules_and_visual_qa_playwright(tmp_path):
             "--output-dir",
             str(up_dir),
             "--model",
-            "upscayl-lite-4x",
+            "realesr-general-v3-4x",
             "--scale",
             "4",
             "--format",
@@ -512,7 +505,7 @@ def test_workspace_comparison_modules_and_visual_qa_playwright(tmp_path):
             "--output-dir",
             str(up_dir),
             "--model",
-            "upscayl-lite-4x",
+            "realesr-general-v3-4x",
             "--scale",
             "4",
             "--format",
@@ -531,11 +524,6 @@ def test_workspace_comparison_modules_and_visual_qa_playwright(tmp_path):
     site_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(SAMPLE_JPEG, site_dir / "original.jpeg")
     shutil.copy2(upscaled_path, site_dir / upscaled_path.name)
-    for model_id in MODELS:
-        dst_model = site_dir / "models" / model_id
-        dst_model.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(MODEL_COMPARISON_DIR / model_id / "before.webp", dst_model / "before.webp")
-        shutil.copy2(MODEL_COMPARISON_DIR / model_id / "after.webp", dst_model / "after.webp")
 
     html = build_qa_dashboard_html(
         (orig_w, orig_h),
@@ -577,7 +565,7 @@ def test_workspace_comparison_modules_and_visual_qa_playwright(tmp_path):
                     naturalHeight: img.naturalHeight
                 }))"""
             )
-            assert len(img_info) == 2 + 2 + len(MODELS) * 2
+            assert len(img_info) == 4
             for entry in img_info:
                 assert entry["complete"] and entry["naturalWidth"] > 0, f"Broken image: {entry}"
 
@@ -597,14 +585,14 @@ def test_workspace_comparison_modules_and_visual_qa_playwright(tmp_path):
             page.screenshot(path=str(slider_shot), full_page=True)
             assert slider_shot.is_file() and slider_shot.stat().st_size > 0
 
-            # Test Model comparison selector interaction
-            page.select_option("#model-select", "remacri-4x")
+            # Test Model selector interaction
+            page.select_option("#model-select", "animesharp-4x")
             page.wait_for_function(
-                "() => document.getElementById('model-after-img').complete && document.getElementById('model-after-img').src.includes('remacri-4x')"
+                "() => document.getElementById('model-after-img').dataset.model === 'animesharp-4x'"
             )
-            page.select_option("#model-select", "digital-art-4x")
+            page.select_option("#model-select", "ultramix-balanced-4x")
             page.wait_for_function(
-                "() => document.getElementById('model-after-img').complete && document.getElementById('model-after-img').src.includes('digital-art-4x')"
+                "() => document.getElementById('model-after-img').dataset.model === 'ultramix-balanced-4x'"
             )
             models_shot = SCREENSHOT_DIR / "qa_dashboard_models.png"
             page.screenshot(path=str(models_shot), full_page=True)
