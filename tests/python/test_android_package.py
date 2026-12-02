@@ -31,3 +31,26 @@ def test_android_release_apk_bundles_native_vulkan_and_all_six_models():
     for model in expected_models:
         assert f"assets/models/{model}.bin" in names
         assert f"assets/models/{model}.param" in names
+
+
+def test_android_repository_does_not_throw_on_injustdecodebounds_null_return():
+    repo_kt = (
+        ROOT
+        / "android"
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "upscalepeak"
+        / "app"
+        / "data"
+        / "UpscaleRepository.kt"
+    ).read_text(encoding="utf-8")
+    assert "ImageStreamHelper" in repo_kt
+    assert "inJustDecodeBounds = true" in repo_kt
+    # Regression guard: openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
+    # always evaluates to null when inJustDecodeBounds = true and falsely triggers ?: throw.
+    assert 'BitmapFactory.decodeStream(it, null, boundsOpts)\n            } ?: throw' not in repo_kt
+    assert 'BitmapFactory.decodeStream(it, null, boundsOpts)\n                } ?: throw' not in repo_kt
+

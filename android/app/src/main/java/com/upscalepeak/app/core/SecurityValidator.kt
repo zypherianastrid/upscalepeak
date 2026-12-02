@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets
 object SecurityValidator {
     const val MAX_INPUT_EDGE_PX = 4096
     const val MAX_INPUT_PIXELS = 16_777_216L // 16 MP safe mobile upper bound
+    const val MAX_INPUT_IMAGE_BYTES = 128L * 1024L * 1024L
     const val MAX_CUSTOM_MODEL_BYTES = 256L * 1024L * 1024L
     private const val NCNN_PARAM_MAGIC = "7767517"
     private val SAFE_MODEL_STEM_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")

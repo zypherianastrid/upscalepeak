@@ -69,6 +69,12 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectImage(uri: Uri) {
         if (_uiState.value.isUpscaling) return
+        _uiState.update {
+            it.copy(
+                errorMessage = null,
+                statusMessage = if (it.language == AppLanguage.ID) "Memuat gambar..." else "Loading image...",
+            )
+        }
         viewModelScope.launch {
             repository.loadSelectedImage(uri)
                 .onSuccess { info ->

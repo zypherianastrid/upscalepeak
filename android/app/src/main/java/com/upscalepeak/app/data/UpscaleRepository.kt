@@ -5,6 +5,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -20,6 +23,7 @@ import com.upscalepeak.app.core.SecurityValidator
 import com.upscalepeak.app.core.TilePlanner
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,7 +34,76 @@ data class LoadedImageInfo(
     val width: Int,
     val height: Int,
     val previewBitmap: Bitmap,
+    val localCachePath: String? = null,
 )
+
+internal data class DecodedImageStage<T>(
+    val cachedFile: File,
+    val width: Int,
+    val height: Int,
+    val preview: T,
+)
+
+internal object ImageStreamHelper {
+    fun copyStreamBounded(
+        openStream: () -> InputStream?,
+        destFile: File,
+        maxBytes: Long = SecurityValidator.MAX_INPUT_IMAGE_BYTES,
+    ): File {
+        val stream = openStream() ?: throw IllegalStateException("Unable to open image stream")
+        destFile.parentFile?.mkdirs()
+        val tempFile = File(destFile.parentFile, "${destFile.name}.tmp")
+        var total = 0L
+        try {
+            stream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw IllegalArgumentException(
+                                "Input image exceeds ${maxBytes / (1024L * 1024L)} MB security limit",
+                            )
+                        }
+                        output.write(buf, 0, n)
+                    }
+                }
+            }
+            if (total <= 0L) {
+                throw IllegalStateException("Selected image file is empty")
+            }
+            if (destFile.exists()) {
+                destFile.delete()
+            }
+            if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+            return destFile
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
+        }
+    }
+
+    fun <T> loadAndValidateFromOpener(
+        openStream: () -> InputStream?,
+        destFile: File,
+        maxBytes: Long = SecurityValidator.MAX_INPUT_IMAGE_BYTES,
+        probeBounds: (File) -> Pair<Int, Int>,
+        decodePreview: (File, Int) -> T?,
+    ): DecodedImageStage<T> {
+        val cached = copyStreamBounded(openStream, destFile, maxBytes)
+        val (width, height) = probeBounds(cached)
+        SecurityValidator.validateImageDimensions(width, height).getOrThrow()
+        val sampleSize = TilePlanner.computePreviewSampleSize(width, height, maxEdge = 2048)
+        val preview = decodePreview(cached, sampleSize)
+            ?: throw IllegalStateException("Corrupt or unsupported image file")
+        return DecodedImageStage(cached, width, height, preview)
+    }
+}
 
 data class CompletedUpscaleOutput(
     val previewBitmap: Bitmap,
@@ -75,7 +148,7 @@ class UpscaleRepository(private val context: Context) {
                 val stem = SecurityValidator.sanitizeModelStem(rawName)
                     ?: throw IllegalArgumentException("Unsafe custom model filename: $rawName")
 
-                val paramBytes = context.contentResolver.openInputStream(paramUri)?.use { it.readBytes() }
+                val paramBytes = openUriInputStream(paramUri)?.use { it.readBytes() }
                     ?: throw IllegalStateException("Cannot read .param file")
                 SecurityValidator.validateCustomModelSize(paramBytes.size.toLong()).getOrThrow()
                 if (!SecurityValidator.isValidNcnnParamHeader(paramBytes)) {
@@ -91,7 +164,7 @@ class UpscaleRepository(private val context: Context) {
                 val targetBin = File(customModelsDir, "$stem.bin")
                 targetParam.writeBytes(paramBytes)
                 var copiedBytes = 0L
-                context.contentResolver.openInputStream(binUri)?.use { input ->
+                openUriInputStream(binUri)?.use { input ->
                     FileOutputStream(targetBin).use { output ->
                         val buf = ByteArray(64 * 1024)
                         while (true) {
@@ -116,30 +189,21 @@ class UpscaleRepository(private val context: Context) {
     suspend fun loadSelectedImage(uri: Uri): Result<LoadedImageInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, boundsOpts)
-                } ?: throw IllegalStateException("Unable to open image stream")
-
-                val width = boundsOpts.outWidth
-                val height = boundsOpts.outHeight
-                SecurityValidator.validateImageDimensions(width, height).getOrThrow()
-
-                val sampleSize = TilePlanner.computePreviewSampleSize(width, height, maxEdge = 2048)
-                val decodeOpts = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val preview = context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, decodeOpts)
-                } ?: throw IllegalStateException("Corrupt or unsupported image file")
+                val cachedInput = File(scratchDir, "active_input.img")
+                val stage = ImageStreamHelper.loadAndValidateFromOpener(
+                    openStream = { openUriInputStream(uri) },
+                    destFile = cachedInput,
+                    probeBounds = ::probeImageBounds,
+                    decodePreview = ::decodeImageBitmap,
+                )
 
                 LoadedImageInfo(
                     uri = uri,
                     displayName = resolveDisplayName(uri),
-                    width = width,
-                    height = height,
-                    previewBitmap = preview,
+                    width = stage.width,
+                    height = stage.height,
+                    previewBitmap = stage.preview,
+                    localCachePath = stage.cachedFile.absolutePath,
                 )
             }
         }
@@ -156,7 +220,7 @@ class UpscaleRepository(private val context: Context) {
         onProgress: (Float) -> Unit,
     ): Result<CompletedUpscaleOutput> = withContext(Dispatchers.IO) {
         runCatching {
-            val fullInput = decodeFullRgbaBitmap(imageInfo.uri)
+            val fullInput = decodeFullRgbaBitmap(imageInfo)
             val pass1InFile = File(scratchDir, "pass1_in.rgba")
             val pass1OutFile = File(scratchDir, "pass1_out.rgba")
             val pass2OutFile = File(scratchDir, "pass2_out.rgba")
@@ -269,14 +333,123 @@ class UpscaleRepository(private val context: Context) {
         }
     }
 
-    private fun decodeFullRgbaBitmap(uri: Uri): Bitmap {
+    private fun openUriInputStream(uri: Uri): InputStream? {
+        val direct = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+        if (direct != null) return direct
+        val afd = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
+        if (afd != null) {
+            return runCatching { afd.createInputStream() }
+                .onFailure { runCatching { afd.close() } }
+                .getOrNull()
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = uri.path?.let(::File)
+            if (file != null && file.isFile) return file.inputStream()
+        }
+        return null
+    }
+
+    private fun readExifOrientation(file: File): Int =
+        runCatching {
+            file.inputStream().use { input ->
+                ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    private fun probeImageBounds(file: File): Pair<Int, Int> {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        var w = boundsOpts.outWidth
+        var h = boundsOpts.outHeight
+        if (w > 0 && h > 0) {
+            val orientation = readExifOrientation(file)
+            return when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90,
+                ExifInterface.ORIENTATION_ROTATE_270,
+                ExifInterface.ORIENTATION_TRANSPOSE,
+                ExifInterface.ORIENTATION_TRANSVERSE,
+                -> h to w
+                else -> w to h
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val src = ImageDecoder.createSource(file)
+                val probe = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    w = info.size.width
+                    h = info.size.height
+                    decoder.setTargetSize(1, 1)
+                }
+                probe.recycle()
+            }
+        }
+        return w to h
+    }
+
+    private fun decodeImageBitmap(file: File, sampleSize: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize.coerceAtLeast(1)
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = false
         }
-        return context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, opts)
-        } ?: throw IllegalStateException("Failed to decode full input bitmap")
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts)
+        if (decoded != null) {
+            return applyExifOrientation(decoded, readExifOrientation(file))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return runCatching {
+                val src = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(src) { decoder, _, _ ->
+                    decoder.setTargetSampleSize(sampleSize.coerceAtLeast(1))
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            else -> return bitmap
+        }
+        val oriented = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (oriented !== bitmap) bitmap.recycle()
+        return oriented
+    }
+
+    private fun decodeFullRgbaBitmap(imageInfo: LoadedImageInfo): Bitmap {
+        val localFile = imageInfo.localCachePath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+            ?: ImageStreamHelper.copyStreamBounded(
+                openStream = { openUriInputStream(imageInfo.uri) },
+                destFile = File(scratchDir, "active_input.img"),
+            )
+        val bmp = decodeImageBitmap(localFile, sampleSize = 1)
+            ?: throw IllegalStateException("Failed to decode full input bitmap")
+        return if (bmp.config == Bitmap.Config.ARGB_8888) {
+            bmp
+        } else {
+            bmp.copy(Bitmap.Config.ARGB_8888, false).also { bmp.recycle() }
+        }
     }
 
     private fun writeBitmapRgba(bitmap: Bitmap, dest: File) {

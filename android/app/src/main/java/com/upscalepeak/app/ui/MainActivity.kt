@@ -1,5 +1,7 @@
 package com.upscalepeak.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -40,13 +42,26 @@ class MainActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
 
-            val photoPicker = rememberLauncherForActivityResult(
-                contract = ActivityResultContracts.PickVisualMedia(),
-            ) { uri ->
+            val onImagePicked: (Uri?) -> Unit = { uri ->
                 if (uri != null) {
+                    runCatching {
+                        contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
                     viewModel.selectImage(uri)
                 }
             }
+
+            val photoPicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.PickVisualMedia(),
+                onResult = onImagePicked,
+            )
+            val fallbackImagePicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.GetContent(),
+                onResult = onImagePicked,
+            )
 
             var pendingParamUri by remember { mutableStateOf<Uri?>(null) }
             val pickBinLauncher = rememberLauncherForActivityResult(
@@ -71,9 +86,13 @@ class MainActivity : ComponentActivity() {
                 StudioScreen(
                     state = state,
                     onPickImage = {
-                        photoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                        )
+                        try {
+                            photoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        } catch (_: ActivityNotFoundException) {
+                            fallbackImagePicker.launch("image/*")
+                        }
                     },
                     onImportCustomModel = {
                         pickParamLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
