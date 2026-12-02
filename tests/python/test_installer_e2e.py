@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SETUP_EXE = ROOT / "dist" / "UpscalePeak-1.0.0-Setup-x64.exe"
+SETUP_EXE = ROOT / "dist" / "UpscalePeak-1.1.0-Setup-x64.exe"
 INSTALLER_RELEASE_EXE = ROOT / "target" / "release" / "upscalepeak-installer.exe"
 PAYLOAD_MAGIC = b"UPSCPK01"
 
@@ -98,6 +98,7 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
         installed_bin = install_dir / "bin" / "upscalepeak-bin.exe"
         installed_vcomp = install_dir / "bin" / "vcomp140.dll"
         installed_model = install_dir / "models" / "animesharp-4x.bin"
+        installed_wdn_model = install_dir / "models" / "realesr-general-wdn-v3-4x.bin"
         installed_icon = install_dir / "assets" / "icons" / "upscalepeak.ico"
         uninstall_exe = install_dir / "uninstall.exe"
 
@@ -106,6 +107,7 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
             installed_bin,
             installed_vcomp,
             installed_model,
+            installed_wdn_model,
             installed_icon,
             uninstall_exe,
         ]:
@@ -121,7 +123,7 @@ def test_silent_install_smoke_launch_and_silent_uninstall(tmp_path: Path):
             install_loc, _ = winreg.QueryValueEx(key, "InstallLocation")
             uninstall_str, _ = winreg.QueryValueEx(key, "UninstallString")
             assert display_name == "UpscalePeak"
-            assert display_version == "1.0.0"
+            assert display_version == "1.1.0"
             assert Path(install_loc) == install_dir
             assert str(uninstall_exe) in uninstall_str
 

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::args::{
     BatchJobConfig, DoubleJobConfig, SingleJobConfig, build_batch_args, build_batch_output_dir,
     build_double_pass1_args, build_double_pass2_args, build_output_file_path, build_single_args,
-    is_windows_path_too_long,
+    is_windows_path_too_long, validate_model_id,
 };
 use crate::metadata::copy_image_metadata;
 use crate::models::find_onnx_model_file;
@@ -201,6 +201,7 @@ impl UpscalePeakRunner {
         paths: &RuntimePaths,
         job: SingleJobConfig,
     ) -> Result<flume::Receiver<UpscaleEvent>> {
+        validate_model_id(&job.model)?;
         let out_file = build_output_file_path(
             &job.image_path,
             &job.output_dir,
@@ -316,6 +317,7 @@ impl UpscalePeakRunner {
         paths: &RuntimePaths,
         job: DoubleJobConfig,
     ) -> Result<flume::Receiver<UpscaleEvent>> {
+        validate_model_id(&job.model)?;
         let out_file = build_output_file_path(
             &job.image_path,
             &job.output_dir,
@@ -479,6 +481,7 @@ impl UpscalePeakRunner {
         paths: &RuntimePaths,
         job: BatchJobConfig,
     ) -> Result<flume::Receiver<UpscaleEvent>> {
+        validate_model_id(&job.model)?;
         let out_dir = build_batch_output_dir(
             &job.output_dir,
             &job.model,

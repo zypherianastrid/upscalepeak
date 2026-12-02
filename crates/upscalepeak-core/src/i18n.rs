@@ -173,6 +173,14 @@ const EN_ENTRIES: &[(&str, &str)] = &[
         "APP.MODEL_SELECTION.MODELS.realesr-general-v3-4x.DESCRIPTION",
         "Fast, lightweight 4x general-purpose upscaler for everyday photos and graphics.",
     ),
+    (
+        "APP.MODEL_SELECTION.MODELS.realesr-general-wdn-v3-4x.NAME",
+        "RealSR General WDN v3 4x",
+    ),
+    (
+        "APP.MODEL_SELECTION.MODELS.realesr-general-wdn-v3-4x.DESCRIPTION",
+        "4x general-purpose upscaler with built-in Wavelet Denoise (WDN) for noisy or compressed photos.",
+    ),
     ("APP.DOUBLE_UPSCALE.TITLE", "Double Upscale"),
     (
         "APP.DOUBLE_UPSCALE.DESCRIPTION",
@@ -460,6 +468,14 @@ const ID_ENTRIES: &[(&str, &str)] = &[
         "APP.MODEL_SELECTION.MODELS.realesr-general-v3-4x.DESCRIPTION",
         "Upscaler 4x cepat dan ringan untuk foto dan grafis sehari-hari.",
     ),
+    (
+        "APP.MODEL_SELECTION.MODELS.realesr-general-wdn-v3-4x.NAME",
+        "RealSR General WDN v3 4x",
+    ),
+    (
+        "APP.MODEL_SELECTION.MODELS.realesr-general-wdn-v3-4x.DESCRIPTION",
+        "Upscaler serbaguna 4x dengan Wavelet Denoise (WDN) bawaan untuk foto berbintik atau terkompresi.",
+    ),
     ("APP.DOUBLE_UPSCALE.TITLE", "Double Upscale"),
     (
         "APP.DOUBLE_UPSCALE.DESCRIPTION",
@@ -660,6 +676,14 @@ mod tests {
         assert_eq!(tr(Language::Id, "SETTINGS.TITLE"), "Pengaturan");
         assert_eq!(tr(Language::En, "APP.FILE_SELECTION.SINGLE_MODE_TYPE"), "Select Image");
         assert_eq!(tr(Language::Id, "APP.FILE_SELECTION.SINGLE_MODE_TYPE"), "Pilih Gambar");
+        assert_eq!(
+            tr(Language::En, "APP.MODEL_SELECTION.MODELS.realesr-general-wdn-v3-4x.NAME"),
+            "RealSR General WDN v3 4x"
+        );
+        assert!(
+            !tr(Language::Id, "APP.MODEL_SELECTION.MODELS.realesr-general-wdn-v3-4x.DESCRIPTION")
+                .is_empty()
+        );
         assert_eq!(tr(Language::Id, "NONEXISTENT.KEY"), "");
     }
 }

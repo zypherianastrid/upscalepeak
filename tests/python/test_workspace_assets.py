@@ -15,6 +15,7 @@ def test_assets_and_binaries_present():
         "esrgan-animesharp-4x",
         "esrgan-ultramix-balanced-4x",
         "realesr-general-v3-4x",
+        "realesr-general-wdn-v3-4x",
     ]
     for m in models:
         assert (ROOT / "resources" / "models" / f"{m}.bin").is_file()

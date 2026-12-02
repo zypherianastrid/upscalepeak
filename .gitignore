@@ -60,3 +60,12 @@ dockerfile
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# android build & third-party native SDK caches
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+/android/third_party/
+/android/keystore/

@@ -17,7 +17,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_EXE = ROOT / "target" / "release" / "upscalepeak.exe"
-SETUP_EXE = ROOT / "dist" / "UpscalePeak-1.0.0-Setup-x64.exe"
+SETUP_EXE = ROOT / "dist" / "UpscalePeak-1.1.0-Setup-x64.exe"
 OUT_DIR = ROOT / "docs" / "screenshots"
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -378,13 +378,13 @@ def run_capture() -> None:
             proc.terminate()
             proc.wait(timeout=5)
 
-        # 2. Dark theme with loaded sample image + upscaled Slider & Lens comparisons
+        # 2. Dark theme with loaded sample image + upscaled Slider & Lens comparisons (using RealSR General WDN v3 4x)
         settings_file.write_text(
             json.dumps(
                 {
                     "theme": "dark",
                     "language": "en",
-                    "model": "realesr-general-v3-4x",
+                    "model": "realesr-general-wdn-v3-4x",
                     "save_output_folder": True,
                     "saved_output_folder": str(temp_out),
                     "turn_off_notifications": True,
@@ -397,20 +397,14 @@ def run_capture() -> None:
         try:
             hwnd = find_window_for_pid(proc.pid)
             time.sleep(1.5)
-            # Click "Select Image" button (x=140, y=152) and select to_upscale.jpeg in File Open dialog
-            click_client(hwnd, 140, 152)
+            # Click "Select Image" button (x=140, y=144) and select to_upscale.jpeg in File Open dialog
+            click_client(hwnd, 140, 144)
             dlg = find_dialog_for_pid(proc.pid, hwnd)
             select_file_in_open_dialog(dlg, ROOT / "to_upscale.jpeg")
             time.sleep(1.0)
 
-            # Resize window taller so Step 1..4 all fit without scrolling, then click UpscalePeak CTA
-            SWP_NOMOVE = 0x0002
-            SWP_NOZORDER = 0x0004
-            user32.SetWindowPos(hwnd, 0, 0, 0, 1242, 950, SWP_NOMOVE | SWP_NOZORDER)
-            time.sleep(0.5)
-
-            # Click UpscalePeak CTA button in Step 4 (client coords: x=174, y=865)
-            click_client(hwnd, 174, 865)
+            # Step 4 CTA is sticky at bottom of standard 1240x820 sidebar (x=174, y=772)
+            click_client(hwnd, 174, 772)
             deadline = time.monotonic() + 30.0
             upscaled_ready = False
             while time.monotonic() < deadline:

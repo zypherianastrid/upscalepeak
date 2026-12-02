@@ -2,15 +2,16 @@
 
 use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use half::f16;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, RgbaImage};
 use ndarray::Array4;
 use ort::environment::Environment;
 use ort::ep::{CPU, DirectML};
@@ -52,6 +53,84 @@ fn parse_directml_device_id(gpu_id: &str) -> i32 {
         .find_map(|tok| tok.trim().parse::<i32>().ok())
         .filter(|&id| id >= 0)
         .unwrap_or(0)
+}
+
+const MAX_INPUT_IMAGE_DIM: u32 = 32_768;
+const MAX_INPUT_IMAGE_PIXELS: u64 = 268_435_456;
+
+/// Verifies image file magic bytes and enforces safe raster dimension limits before full decode.
+pub fn validated_image_dimensions(path: &Path) -> Result<(u32, u32)> {
+    let reader = ImageReader::open(path)
+        .with_context(|| format!("Failed to open image '{}'", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("Failed to inspect image format '{}'", path.display()))?;
+    if reader.format().is_none() {
+        bail!("Unsupported or corrupt image header: {}", path.display());
+    }
+    let (w, h) = reader
+        .into_dimensions()
+        .with_context(|| format!("Invalid image header in '{}'", path.display()))?;
+    if w == 0 || h == 0 {
+        bail!("Image has zero dimensions: {}", path.display());
+    }
+    if w > MAX_INPUT_IMAGE_DIM || h > MAX_INPUT_IMAGE_DIM {
+        bail!(
+            "Image dimensions ({w}x{h}) exceed safety limit ({MAX_INPUT_IMAGE_DIM}px per side)"
+        );
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_INPUT_IMAGE_PIXELS {
+        bail!("Image pixel count ({pixels}) exceeds safety limit ({MAX_INPUT_IMAGE_PIXELS})");
+    }
+    Ok((w, h))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionCacheKey {
+    onnx_path: PathBuf,
+    gpu_id: String,
+    modified: Option<SystemTime>,
+}
+
+struct CachedOnnxSession {
+    key: SessionCacheKey,
+    session: Session,
+    using_directml: bool,
+}
+
+static SESSION_CACHE: Mutex<Option<CachedOnnxSession>> = Mutex::new(None);
+
+fn make_session_cache_key(onnx_path: &Path, gpu_id: &str) -> SessionCacheKey {
+    let canonical = fs::canonicalize(onnx_path).unwrap_or_else(|_| onnx_path.to_path_buf());
+    let modified = fs::metadata(&canonical).and_then(|m| m.modified()).ok();
+    SessionCacheKey {
+        onnx_path: canonical,
+        gpu_id: gpu_id.trim().to_ascii_lowercase(),
+        modified,
+    }
+}
+
+fn acquire_onnx_session(onnx_path: &Path, gpu_id: &str) -> Result<(Session, bool, SessionCacheKey)> {
+    let key = make_session_cache_key(onnx_path, gpu_id);
+    if let Ok(mut guard) = SESSION_CACHE.lock() {
+        if let Some(cached) = guard.take() {
+            if cached.key == key {
+                return Ok((cached.session, cached.using_directml, key));
+            }
+        }
+    }
+    let (session, using_directml) = build_onnx_session(onnx_path, gpu_id)?;
+    Ok((session, using_directml, key))
+}
+
+fn release_onnx_session(key: SessionCacheKey, session: Session, using_directml: bool) {
+    if let Ok(mut guard) = SESSION_CACHE.lock() {
+        *guard = Some(CachedOnnxSession {
+            key,
+            session,
+            using_directml,
+        });
+    }
 }
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
@@ -356,19 +435,32 @@ fn save_output_image(
             };
             if let Some(alpha_plane) = alpha {
                 let (w, h) = rgb.dimensions();
-                let mut rgba = RgbaImage::new(w, h);
-                for y in 0..h {
-                    for x in 0..w {
-                        let p = rgb.get_pixel(x, y);
-                        let a = alpha_plane.get_pixel(x, y)[0];
-                        rgba.put_pixel(x, y, Rgba([p[0], p[1], p[2], a]));
-                    }
+                let rgb_raw = rgb.as_raw();
+                let alpha_raw = alpha_plane.as_raw();
+                let mut rgba_raw = vec![0u8; (w as usize) * (h as usize) * 4];
+                for ((dst, src_rgb), &a) in rgba_raw
+                    .chunks_exact_mut(4)
+                    .zip(rgb_raw.chunks_exact(3))
+                    .zip(alpha_raw.iter())
+                {
+                    dst[0] = src_rgb[0];
+                    dst[1] = src_rgb[1];
+                    dst[2] = src_rgb[2];
+                    dst[3] = a;
                 }
-                rgba.save_with_format(output_path, img_fmt).with_context(|| {
+                let rgba = RgbaImage::from_raw(w, h, rgba_raw)
+                    .context("Failed to assemble RGBA output buffer")?;
+                let file = File::create(output_path)
+                    .with_context(|| format!("Failed to create '{}'", output_path.display()))?;
+                let mut writer = BufWriter::new(file);
+                rgba.write_to(&mut writer, img_fmt).with_context(|| {
                     format!("Failed to save image '{}'", output_path.display())
                 })?;
             } else {
-                rgb.save_with_format(output_path, img_fmt).with_context(|| {
+                let file = File::create(output_path)
+                    .with_context(|| format!("Failed to create '{}'", output_path.display()))?;
+                let mut writer = BufWriter::new(file);
+                rgb.write_to(&mut writer, img_fmt).with_context(|| {
                     format!("Failed to save image '{}'", output_path.display())
                 })?;
             }
@@ -400,7 +492,8 @@ fn upscale_image_onnx_inner(
         return Ok(false);
     }
 
-    let (mut session, mut using_directml) = build_onnx_session(params.onnx_path, params.gpu_id)?;
+    let (mut session, mut using_directml, cache_key) =
+        acquire_onnx_session(params.onnx_path, params.gpu_id)?;
     let input_name = session
         .inputs()
         .first()
@@ -408,20 +501,27 @@ fn upscale_image_onnx_inner(
         .unwrap_or_else(|| "input".to_string());
     let static_dims = detect_static_spatial_dims(&session);
 
+    let (orig_w, orig_h) = validated_image_dimensions(params.input_path)?;
     let dyn_img = image::open(params.input_path)
         .with_context(|| format!("Failed to open input image '{}'", params.input_path.display()))?;
-    let (orig_w, orig_h) = dyn_img.dimensions();
-    if orig_w == 0 || orig_h == 0 {
-        bail!("Input image has zero dimensions");
-    }
 
     let has_alpha = dyn_img.color().has_alpha();
-    let alpha_orig = if has_alpha {
-        Some(dyn_img.to_rgba8().pixels().map(|p| p[3]).collect::<Vec<u8>>())
+    let (rgb_img, alpha_orig) = if has_alpha {
+        let rgba = dyn_img.to_rgba8();
+        let raw = rgba.as_raw();
+        let px_count = (orig_w as usize) * (orig_h as usize);
+        let mut rgb_raw = Vec::with_capacity(px_count * 3);
+        let mut alpha_raw = Vec::with_capacity(px_count);
+        for px in raw.chunks_exact(4) {
+            rgb_raw.extend_from_slice(&px[..3]);
+            alpha_raw.push(px[3]);
+        }
+        let rgb = RgbImage::from_raw(orig_w, orig_h, rgb_raw)
+            .context("Failed to extract RGB planes from RGBA image")?;
+        (rgb, Some(alpha_raw))
     } else {
-        None
+        (dyn_img.to_rgb8(), None)
     };
-    let rgb_img = dyn_img.to_rgb8();
 
     let mut tile_size = if params.tile_size > 0 {
         params.tile_size.clamp(32, 1024)
@@ -545,22 +645,29 @@ fn upscale_image_onnx_inner(
             let dst_off_x = in_x0 * scale_x;
             let dst_off_y = in_y0 * scale_y;
 
+            let dest_w = dest.width();
+            let dest_h = dest.height();
+            let dest_buf = dest.as_mut();
+            let row_stride = dest_w as usize * 3;
             for y in 0..valid_h {
                 let sy = (src_off_y + y) as usize;
                 let dy = dst_off_y + y;
-                if sy >= out_tile_h || dy >= dest.height() {
+                if sy >= out_tile_h || dy >= dest_h {
                     continue;
                 }
-                for x in 0..valid_w {
-                    let sx = (src_off_x + x) as usize;
-                    let dx = dst_off_x + x;
-                    if sx >= out_tile_w || dx >= dest.width() {
-                        continue;
-                    }
-                    let r = (tile_out[[0, 0, sy, sx]].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let g = (tile_out[[0, 1, sy, sx]].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let b = (tile_out[[0, 2, sy, sx]].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    dest.put_pixel(dx, dy, Rgb([r, g, b]));
+                let copy_w = valid_w
+                    .min(dest_w.saturating_sub(dst_off_x))
+                    .min((out_tile_w as u32).saturating_sub(src_off_x)) as usize;
+                let row_start = (dy as usize) * row_stride + (dst_off_x as usize) * 3;
+                let sx0 = src_off_x as usize;
+                for x in 0..copy_w {
+                    let sx = sx0 + x;
+                    let di = row_start + x * 3;
+                    dest_buf[di] = (tile_out[[0, 0, sy, sx]].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dest_buf[di + 1] =
+                        (tile_out[[0, 1, sy, sx]].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dest_buf[di + 2] =
+                        (tile_out[[0, 2, sy, sx]].clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
             }
 
@@ -573,8 +680,11 @@ fn upscale_image_onnx_inner(
     }
 
     if cancelled.load(Ordering::SeqCst) {
+        release_onnx_session(cache_key, session, using_directml);
         return Ok(false);
     }
+
+    release_onnx_session(cache_key, session, using_directml);
 
     let mut final_rgb = out_rgb.unwrap_or_else(|| RgbImage::new(orig_w, orig_h));
 
@@ -629,6 +739,7 @@ fn upscale_image_onnx_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{GenericImageView, Rgb, Rgba};
     use std::path::PathBuf;
 
     fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
@@ -675,6 +786,7 @@ mod tests {
         vi
     }
 
+    #[allow(dead_code)]
     fn pb_tensor_value_info(name: &str) -> Vec<u8> {
         pb_tensor_value_info_with_type(name, 1) // FLOAT
     }
@@ -942,6 +1054,32 @@ mod tests {
         );
         assert_eq!(outcome, OnnxOutcome::Success);
         assert_eq!(image::open(&out_png).unwrap().dimensions(), (32, 32));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validated_image_dimensions_and_session_cache() {
+        let dir = temp_dir("cache_guard");
+        let fake = dir.join("bad.png");
+        fs::write(&fake, b"not an image").unwrap();
+        assert!(validated_image_dimensions(&fake).is_err());
+
+        let valid_png = dir.join("ok.png");
+        let rgb = RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]));
+        rgb.save(&valid_png).unwrap();
+        assert_eq!(validated_image_dimensions(&valid_png).unwrap(), (8, 8));
+
+        let onnx_path = dir.join("tiny-2x.onnx");
+        fs::write(&onnx_path, build_minimal_2x_onnx_model_bytes()).unwrap();
+        let (s1, dml1, k1) = acquire_onnx_session(&onnx_path, "cpu").unwrap();
+        release_onnx_session(k1.clone(), s1, dml1);
+
+        // Second acquire with same key hits cache cleanly
+        let (s2, dml2, k2) = acquire_onnx_session(&onnx_path, "cpu").unwrap();
+        assert_eq!(k1, k2);
+        assert_eq!(dml2, false);
+        release_onnx_session(k2, s2, dml2);
 
         let _ = fs::remove_dir_all(&dir);
     }

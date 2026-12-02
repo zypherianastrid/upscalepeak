@@ -1231,7 +1231,7 @@ impl InstallerWizard {
             self.stage = WizardStage::Error;
             self.last_error_is_permission = false;
             self.error_message = Some(
-                "This executable is an unpacked installer stub without an embedded payload. Run dist\\UpscalePeak-1.0.0-Setup-x64.exe instead."
+                "This executable is an unpacked installer stub without an embedded payload. Run dist\\UpscalePeak-1.1.0-Setup-x64.exe instead."
                     .to_string(),
             );
             cx.notify();
@@ -1489,7 +1489,7 @@ impl Render for InstallerWizard {
                                     .whitespace_normal()
                                     .text_sm()
                                     .text_color(colors.text_secondary)
-                                    .child("Install UpscalePeak AI Image Upscaler with bundled Vulkan NCNN runtime and 10 neural upscaling models."),
+                                    .child("Install UpscalePeak AI Image Upscaler with bundled Vulkan NCNN runtime and 6 neural upscaling models."),
                             )
                             .when(missing_payload, |col| {
                                 col.child(
@@ -1516,7 +1516,7 @@ impl Render for InstallerWizard {
                                                 .whitespace_normal()
                                                 .text_xs()
                                                 .text_color(colors.text_primary)
-                                                .child("No embedded payload was found in this executable. Please run dist\\UpscalePeak-1.0.0-Setup-x64.exe to install."),
+                                                .child("No embedded payload was found in this executable. Please run dist\\UpscalePeak-1.1.0-Setup-x64.exe to install."),
                                         ),
                                 )
                             })

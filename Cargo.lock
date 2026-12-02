@@ -4912,7 +4912,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "upscalepeak-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "flume 0.11.1",
@@ -4930,7 +4930,7 @@ dependencies = [
 
 [[package]]
 name = "upscalepeak-installer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4947,7 +4947,7 @@ dependencies = [
 
 [[package]]
 name = "upscalepeak-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "embed-resource",

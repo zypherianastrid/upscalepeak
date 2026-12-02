@@ -87,14 +87,15 @@ def test_core_cli_single_and_batch_args(tmp_path):
 
 
 def test_core_cli_scan_models_and_sysinfo(tmp_path):
-    # Built-in models folder should scan 5 models
+    # Built-in models folder should scan 6 models
     res_valid = subprocess.run(
         [str(CLI), "--scan-models", str(ROOT / "resources" / "models")],
         capture_output=True, text=True, check=True,
     )
     models_data = json.loads(res_valid.stdout)
-    assert models_data["count"] == 5
+    assert models_data["count"] == 6
     assert "animesharp-4x" in models_data["models"]
+    assert "realesr-general-wdn-v3-4x" in models_data["models"]
 
     # Empty folder should fail cleanly
     empty_dir = tmp_path / "empty_models"

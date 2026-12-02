@@ -147,6 +147,54 @@ pub fn is_windows_path_too_long(path: &Path) -> bool {
     path.to_string_lossy().encode_utf16().count() >= 255
 }
 
+/// Validates and normalizes `gpu_id` for CLI / DirectML selection.
+///
+/// Accepts empty/whitespace (`Some("")`), `"cpu"` (case-insensitive -> `Some("cpu")`),
+/// or comma-separated non-negative GPU indices (`"0"`, `"0, 1"` -> `Some("0,1")`).
+/// Returns `None` for malformed tokens or flag-injection attempts.
+pub fn sanitize_gpu_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    if trimmed.eq_ignore_ascii_case("cpu") {
+        return Some("cpu".to_string());
+    }
+
+    let mut normalized = Vec::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let parsed: u32 = tok.parse().ok()?;
+        normalized.push(parsed.to_string());
+    }
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized.join(","))
+    }
+}
+
+/// Validates that a model identifier is a safe single path component without traversal or flag prefixes.
+pub fn validate_model_id(model: &str) -> Result<()> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed != model {
+        bail!("Invalid model identifier");
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        bail!("Unsafe model identifier: {model}");
+    }
+    Ok(())
+}
+
 struct CommonArgSpec<'a> {
     input: &'a Path,
     output: &'a Path,
@@ -183,10 +231,11 @@ fn assemble_args(spec: CommonArgSpec<'_>) -> Vec<String> {
     args.push("-n".to_string());
     args.push(spec.model.to_string());
 
-    let trimmed_gpu = spec.gpu_id.trim();
-    if !trimmed_gpu.is_empty() {
-        args.push("-g".to_string());
-        args.push(trimmed_gpu.to_string());
+    if let Some(sanitized_gpu) = sanitize_gpu_id(spec.gpu_id) {
+        if !sanitized_gpu.is_empty() && sanitized_gpu != "cpu" {
+            args.push("-g".to_string());
+            args.push(sanitized_gpu);
+        }
     }
 
     args.push("-f".to_string());
@@ -432,5 +481,22 @@ mod tests {
         let long_path = PathBuf::from(format!("C:\\{}", "a".repeat(255)));
         assert!(is_windows_path_too_long(&long_path));
         assert!(!is_windows_path_too_long(Path::new(r"C:\short.png")));
+    }
+
+    #[test]
+    fn test_sanitize_gpu_id_and_validate_model_id() {
+        assert_eq!(sanitize_gpu_id(""), Some(String::new()));
+        assert_eq!(sanitize_gpu_id("  0, 1 "), Some("0,1".to_string()));
+        assert_eq!(sanitize_gpu_id("CPU"), Some("cpu".to_string()));
+        assert_eq!(sanitize_gpu_id("0 --help"), None);
+        assert_eq!(sanitize_gpu_id("-i evil"), None);
+        assert_eq!(sanitize_gpu_id("0;calc"), None);
+
+        assert!(validate_model_id("realesr-general-wdn-v3-4x").is_ok());
+        assert!(validate_model_id("4x_NMKD-Siax_200k").is_ok());
+        assert!(validate_model_id("../secret").is_err());
+        assert!(validate_model_id("sub/model").is_err());
+        assert!(validate_model_id(r"sub\model").is_err());
+        assert!(validate_model_id("").is_err());
     }
 }

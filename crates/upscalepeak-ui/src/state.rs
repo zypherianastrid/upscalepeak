@@ -8,6 +8,7 @@ use upscalepeak_core::{
     AppSettings, BUILT_IN_MODELS, BatchJobConfig, DoubleJobConfig, Language, RuntimePaths,
     SaveFormat, SingleJobConfig, SystemSpecs, ThemeMode, UpscaleEvent, UpscalePeakRunner,
     collect_system_info, is_built_in_model, resolve_runtime_paths, scan_custom_models, tr,
+    validated_image_dimensions,
 };
 
 use crate::clipboard::is_supported_image_path;
@@ -260,7 +261,7 @@ impl UpscalePeakState {
         self.persist_settings_logged();
     }
 
-    /// Validates image extension, reads dimensions, and sets [`Self::selected_image`].
+    /// Validates image extension, magic-byte header, and safe bounds, then sets [`Self::selected_image`].
     pub fn load_image_from_path(&mut self, path: PathBuf) -> Result<()> {
         if !is_supported_image_path(&path) {
             bail!("{}", self.t("ERRORS.INVALID_IMAGE_ERROR.DESCRIPTION"));
@@ -268,9 +269,8 @@ impl UpscalePeakState {
         if !path.is_file() {
             bail!("Image file does not exist: {}", path.display());
         }
-        let dims = image::image_dimensions(&path)
-            .ok()
-            .map(|(width, height)| ImageDimensions { width, height });
+        let (width, height) = validated_image_dimensions(&path)?;
+        let dims = Some(ImageDimensions { width, height });
         self.push_log(format!("Loaded image: {}", path.display()));
         self.set_selected_image(path, dims);
         Ok(())
@@ -1349,6 +1349,28 @@ mod tests {
         state.set_batch_mode(true);
         assert_eq!(state.last_output_path, None);
         assert_eq!(state.upscaled_image_dims, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_image_rejects_spoofed_magic_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "upscalepeak_magic_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake_png = dir.join("spoofed.png");
+        std::fs::write(&fake_png, b"not actually a png file").unwrap();
+
+        let mut state = UpscalePeakState::with_settings_for_test(AppSettings::default(), None);
+        assert!(
+            state.load_image_from_path(fake_png).is_err(),
+            "Spoofed non-image payload with .png extension must be rejected"
+        );
+        assert!(state.selected_image.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

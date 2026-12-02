@@ -127,7 +127,7 @@ impl AppSettings {
         self.save_to(&path)
     }
 
-    /// Saves settings as formatted JSON to `path`, creating parent directories as needed.
+    /// Saves settings atomically as formatted JSON to `path`, creating parent directories as needed.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
@@ -135,8 +135,22 @@ impl AppSettings {
             })?;
         }
         let json = serde_json::to_string_pretty(self).context("Failed to serialize settings")?;
-        std::fs::write(path, json)
-            .with_context(|| format!("Failed to write settings file: {}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp_path, &json) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!("Failed to write temporary settings file: {}", tmp_path.display())
+            });
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("Failed to replace settings file: {}", path.display()));
+        }
         Ok(())
     }
 
@@ -196,6 +210,14 @@ mod tests {
         let reset = AppSettings::reset_at(&file).unwrap();
         assert_eq!(reset, AppSettings::default());
         assert_eq!(AppSettings::load_from(&file).unwrap(), AppSettings::default());
+
+        // Atomic save leaves no temporary sibling files behind
+        let remaining: Vec<_> = fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["settings.json".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

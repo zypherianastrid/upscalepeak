@@ -13,16 +13,17 @@ pub enum ModelFormat {
     Onnx,
 }
 
-/// The 5 built-in AI models bundled with UpscalePeak.
+/// The 6 built-in AI models bundled with UpscalePeak.
 pub const BUILT_IN_MODELS: &[&str] = &[
     "animesharp-4x",
     "ultramix-balanced-4x",
     "esrgan-animesharp-4x",
     "esrgan-ultramix-balanced-4x",
     "realesr-general-v3-4x",
+    "realesr-general-wdn-v3-4x",
 ];
 
-/// Returns `true` if `model` is one of the 7 built-in models.
+/// Returns `true` if `model` is one of the 6 built-in models.
 pub fn is_built_in_model(model: &str) -> bool {
     BUILT_IN_MODELS.contains(&model)
 }
@@ -105,7 +106,10 @@ pub fn scan_custom_models(dir: &Path) -> Result<Vec<String>> {
 
 /// Finds `<model>.onnx` inside `models_dir` (exact match first, then case-insensitive scan).
 pub fn find_onnx_model_file(models_dir: &Path, model: &str) -> Option<PathBuf> {
-    if is_built_in_model(model) || !models_dir.is_dir() {
+    if is_built_in_model(model)
+        || !models_dir.is_dir()
+        || crate::args::validate_model_id(model).is_err()
+    {
         return None;
     }
 
@@ -177,12 +181,13 @@ mod tests {
 
     #[test]
     fn test_built_in_models_list() {
-        assert_eq!(BUILT_IN_MODELS.len(), 5);
+        assert_eq!(BUILT_IN_MODELS.len(), 6);
         assert!(is_built_in_model("animesharp-4x"));
         assert!(is_built_in_model("ultramix-balanced-4x"));
         assert!(is_built_in_model("esrgan-animesharp-4x"));
         assert!(is_built_in_model("esrgan-ultramix-balanced-4x"));
         assert!(is_built_in_model("realesr-general-v3-4x"));
+        assert!(is_built_in_model("realesr-general-wdn-v3-4x"));
         assert!(!is_built_in_model("upscalepeak-standard-4x"));
         assert!(!is_built_in_model("my-custom-4x"));
     }

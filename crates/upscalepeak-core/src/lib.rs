@@ -13,7 +13,8 @@ pub mod sysinfo;
 pub use args::{
     BatchJobConfig, DoubleJobConfig, SaveFormat, SingleJobConfig, build_batch_args,
     build_batch_output_dir, build_double_pass1_args, build_double_pass2_args,
-    build_output_file_path, build_single_args, is_windows_path_too_long,
+    build_output_file_path, build_single_args, is_windows_path_too_long, sanitize_gpu_id,
+    validate_model_id,
 };
 pub use i18n::{I18nParityReport, Language, check_key_parity, tr};
 pub use metadata::copy_image_metadata;
@@ -21,6 +22,7 @@ pub use models::{
     BUILT_IN_MODELS, ModelFormat, detect_model_format, find_onnx_model_file, infer_model_scale,
     is_built_in_model, scan_custom_models,
 };
+pub use onnx_engine::validated_image_dimensions;
 pub use paths::{RuntimePaths, resolve_runtime_paths};
 pub use runner::{UpscaleEvent, UpscalePeakRunner};
 pub use settings::{AppSettings, ThemeMode, settings_path};

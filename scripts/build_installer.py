@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 STAGING_DIR = ROOT / "target" / "staging"
 DIST_DIR = ROOT / "dist"
 OUTPUT_SETUP_EXE = DIST_DIR / f"UpscalePeak-{VERSION}-Setup-x64.exe"

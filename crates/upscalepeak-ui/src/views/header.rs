@@ -55,7 +55,7 @@ pub fn render_header(
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(colors.text_primary)
-                        .child(format!("{app_title} v1.0")),
+                        .child(format!("{app_title} v{}", env!("CARGO_PKG_VERSION"))),
                 )
                 .child(studio_button(
                     "header-sidebar-toggle",

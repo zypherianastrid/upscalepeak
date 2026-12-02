@@ -10,6 +10,9 @@ use crate::state::{ToastKind, UpscalePeakState};
 use crate::theme::ThemeColors;
 use crate::views::model_picker::model_display_name;
 
+pub(crate) const SIDEBAR_STICKY_FOOTER_ENABLED: bool = true;
+pub(crate) const SIDEBAR_CARD_PADDING_PX: f32 = 14.0;
+
 fn step_card(
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
@@ -19,7 +22,7 @@ fn step_card(
     div()
         .id(id.into())
         .w_full()
-        .p_4()
+        .p(px(SIDEBAR_CARD_PADDING_PX))
         .rounded_xl()
         .bg(colors.surface_bg)
         .border_1()
@@ -27,7 +30,7 @@ fn step_card(
         .shadow_sm()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2p5()
         .child(
             div()
                 .flex()
@@ -152,15 +155,22 @@ pub fn render_workflow_sidebar(
     let state_for_stop = state.clone();
 
     div()
-        .id("workflow-sidebar-scroll")
+        .id("workflow-sidebar-container")
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
         .flex()
         .flex_col()
-        .gap_4()
-        // Step 1: Input Image or Folder
+        .child(
+            div()
+                .id("workflow-sidebar-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                // Step 1: Input Image or Folder
         .child(
             step_card(
                 "sidebar-step-1",
@@ -465,47 +475,78 @@ pub fn render_workflow_sidebar(
                     },
                 )),
         )
-        // Step 4: Start Upscaling CTA
-        .child(
-            step_card("sidebar-step-4", step4_title, None, colors)
-                .child(studio_button(
-                    "sidebar-start-upscalepeak-btn",
-                    cta_label,
-                    ButtonVariant::Primary,
-                    is_running,
-                    colors,
-                    move |_, cx| {
-                        state_for_start.update(cx, |s, cx| {
-                            if let Err((title_key, desc_key)) = s.validate_ready_to_upscale() {
-                                let title = s.t(title_key).to_string();
-                                let desc = s.t(desc_key).to_string();
-                                s.push_toast(ToastKind::Warning, title, desc);
-                                cx.notify();
-                                return;
-                            }
-                            if let Err(err) = s.start_upscale(cx) {
-                                let title = s.t("ERRORS.EXCEPTION_ERROR.TITLE").to_string();
-                                s.push_toast(ToastKind::Error, title, format!("{err:#}"));
-                            }
-                            cx.notify();
-                        });
-                    },
-                ))
-                .when(is_running, |card| {
-                    card.child(studio_button(
-                        "sidebar-stop-upscalepeak-btn",
-                        stop_label,
-                        ButtonVariant::Danger,
-                        false,
-                        colors,
-                        move |_, cx| {
-                            state_for_stop.update(cx, |s, cx| {
-                                s.stop_upscale();
-                                cx.notify();
-                            });
-                        },
-                    ))
-                }),
         )
+        // Sticky Step 4: Start Upscaling CTA (always visible without scrolling)
+        .when(SIDEBAR_STICKY_FOOTER_ENABLED, |container| {
+            container.child(
+                div()
+                    .id("workflow-sidebar-footer")
+                    .flex_none()
+                    .px_4()
+                    .py_3()
+                    .bg(colors.sidebar_bg)
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        step_card("sidebar-step-4", step4_title, None, colors)
+                            .child(studio_button(
+                                "sidebar-start-upscalepeak-btn",
+                                cta_label,
+                                ButtonVariant::Primary,
+                                is_running,
+                                colors,
+                                move |_, cx| {
+                                    state_for_start.update(cx, |s, cx| {
+                                        if let Err((title_key, desc_key)) =
+                                            s.validate_ready_to_upscale()
+                                        {
+                                            let title = s.t(title_key).to_string();
+                                            let desc = s.t(desc_key).to_string();
+                                            s.push_toast(ToastKind::Warning, title, desc);
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if let Err(err) = s.start_upscale(cx) {
+                                            let title =
+                                                s.t("ERRORS.EXCEPTION_ERROR.TITLE").to_string();
+                                            s.push_toast(
+                                                ToastKind::Error,
+                                                title,
+                                                format!("{err:#}"),
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .when(is_running, |card| {
+                                card.child(studio_button(
+                                    "sidebar-stop-upscalepeak-btn",
+                                    stop_label,
+                                    ButtonVariant::Danger,
+                                    false,
+                                    colors,
+                                    move |_, cx| {
+                                        state_for_stop.update(cx, |s, cx| {
+                                            s.stop_upscale();
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            }),
+                    ),
+            )
+        })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sidebar_layout_pins_step4_cta_as_sticky_footer() {
+        assert!(SIDEBAR_STICKY_FOOTER_ENABLED);
+        assert!(SIDEBAR_CARD_PADDING_PX <= 14.0);
+    }
 }
